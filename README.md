@@ -28,7 +28,7 @@ install.bat                   rem build, install to %LOCALAPPDATA%\claude-rotate
 install.bat \\server\share    rem the same, and sync with a network share
 ```
 
-Neither needs administrator rights. Both can be run again to update.
+Neither needs administrator rights. Both can be run again to update. Run again without a share path, they keep the share set earlier; to change it, pass the new path.
 
 The Windows installer and the Windows-specific code compile but have not been run on a Windows machine yet.
 

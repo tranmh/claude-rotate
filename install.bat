@@ -35,7 +35,14 @@ setx CLAUDE_ROTATE_SHARE "%~1" >nul
 if errorlevel 1 goto :sharefailed
 set "CLAUDE_ROTATE_SHARE=%~1"
 echo Share set to %~1 (user environment variable CLAUDE_ROTATE_SHARE)
+goto :shareready
 :noshare
+rem No share given: keep the one stored by an earlier run. Read it from the
+rem registry, because a console window that was opened before that run (or the
+rem very window it ran in) does not have the variable.
+for /f "tokens=2,*" %%A in ('reg query "HKCU\Environment" /v CLAUDE_ROTATE_SHARE 2^>nul ^| find /I "CLAUDE_ROTATE_SHARE"') do set "CLAUDE_ROTATE_SHARE=%%B"
+if defined CLAUDE_ROTATE_SHARE echo Share kept: %CLAUDE_ROTATE_SHARE%
+:shareready
 
 rem Start at every logon of this user.
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v claude-rotate /t REG_SZ /d "\"%DEST%\claude-rotatew.exe\"" /f >nul
