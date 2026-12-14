@@ -81,6 +81,59 @@ Details:
 
 **Security:** the share file contains the refresh tokens of every account. Anyone who can read that folder has full access to those accounts. Restrict the folder to yourself.
 
+## Example: a USB stick on a FRITZ!Box
+
+A USB stick plugged into a FRITZ!Box can serve as the share. These steps follow AVM's guides for FRITZ!OS in general; menu names can differ slightly between models and versions. The rotator's share lock has not yet been run against a FRITZ!Box, so check the log for `share in sync` after the first start.
+
+### 1. FRITZ!Box
+
+1. Plug the stick into a USB port on the box.
+2. Open `http://fritz.box` and go to **Home Network → USB / Storage** (on some versions **Storage (NAS)**).
+3. On the **Home Network Sharing** tab, enable **Access via network drive (SMB)**.
+4. Under **System → FRITZ!Box Users**, create a dedicated user, for example `rotate`, with a strong password.
+5. For that user, enable **Access to NAS contents** and add one directory on the stick with read and write permission. Leave **Access from the internet allowed** off.
+6. Create a folder on the stick for the pool, for example `claude-rotate`.
+
+### 2. Each Windows PC
+
+1. In Explorer, enter `\\fritz.box`, log in as the `rotate` user and tick **Remember my credentials**.
+2. Find the folder; the path is typically `\\fritz.box\FRITZ.NAS\<stick name>\claude-rotate`.
+3. Run:
+   ```bat
+   install.bat "\\fritz.box\FRITZ.NAS\<stick name>\claude-rotate"
+   ```
+
+### 3. Each Linux PC
+
+AVM's guides do not cover Linux; this is standard CIFS practice.
+
+1. Install the client: `sudo apt install cifs-utils`
+2. Put the login in a file only you can read, `~/.fritz-credentials` (`chmod 600`):
+   ```
+   username=rotate
+   password=...
+   ```
+3. Add one line to `/etc/fstab`, replacing `<stick name>` and `<user>`:
+   ```
+   //fritz.box/FRITZ.NAS/<stick name>/claude-rotate /mnt/claude-rotate cifs credentials=/home/<user>/.fritz-credentials,uid=<user>,gid=<user>,file_mode=0600,dir_mode=0700,vers=3.0,nofail,x-systemd.automount 0 0
+   ```
+4. Mount it and install:
+   ```bash
+   sudo mkdir -p /mnt/claude-rotate && sudo mount /mnt/claude-rotate
+   ./install.sh /mnt/claude-rotate
+   ```
+
+If the mount fails with `vers=3.0`, the FRITZ!OS version is too old: SMB 2 and 3 arrived with FRITZ!OS 7.20. Update the firmware instead of falling back to the insecure `vers=1.0`.
+
+### 4. Create the pool file once
+
+From one PC, with the background copy stopped, run the `-share-init` command the installer prints at the end.
+
+### Limits of this setup
+
+- **Home network only.** The FRITZ!Box offers its storage over the internet through the browser or FTP, not as a network drive. A PC outside the house needs the FRITZ!Box VPN (WireGuard) to see the share.
+- **The stick is not encrypted.** It holds the sign-in tokens of every account. Anyone who pulls the stick, or knows the `rotate` password, has full access to them.
+
 ## Options
 
 | Flag | Default | Purpose |
