@@ -30,7 +30,9 @@ install.bat \\server\share    rem the same, and sync with a network share
 
 Neither needs administrator rights. Both can be run again to update. Run again without a share path, they keep the share set earlier; to change it, pass the new path.
 
-The Windows installer and the Windows-specific code compile but have not been run on a Windows machine yet.
+`install.bat` only starts `install.ps1`, which does the work and is written for Windows PowerShell 5.1, the version every Windows 10 and 11 has.
+
+The Windows installer and the Windows-specific code have not been run on a Windows machine yet. The code compiles for Windows, and the installer's logic is tested on Linux with the registry, the user environment and process handling replaced by stand-ins (see Development).
 
 ## Adding accounts
 
@@ -46,6 +48,14 @@ Every 5 minutes:
 4. **All full.** If every usable account is at or above the threshold, the least-used one is activated and a warning is sent: a log line, a desktop notification, and an entry in the log file. The warning repeats at most once an hour.
 
 Usage can only be measured for the active account, so figures for the others are last-known values. A stored 5-hour figure older than 5 hours, or a weekly figure older than 7 days, counts as reset.
+
+Every check ends with one log line listing the last-known usage of all accounts, so the log file shows how usage develops over time:
+
+```
+usage: 81dc3c0d/a19bd524 5h 10% week 19% (now) active | 81dc3c0d/54c391ef 5h 4% week 11% (3m ago) | 8fd66472/54c391ef 5h 0% week 0% (2h ago)
+```
+
+The time in brackets is the age of the figure; with a share, the figures of accounts that are active on other PCs come from those PCs. `grep 'usage:' ~/.claude/credentials-rotation.log` shows only these lines.
 
 ### Valid and invalid credentials
 
@@ -193,7 +203,7 @@ Only one copy can run per config directory; a second one exits with an error.
 |---|---|
 | `~/.claude/.credentials.json` | the active credential (owned by Claude Code) |
 | `~/.claude/.credentials.rotation.json` | the pool |
-| `~/.claude/credentials-rotation.log` | log; contains no tokens. Kept below 5 MB: when it gets there, the oldest lines are dropped and the newest 2.5 MB (about three months at one check every 5 minutes) stay |
+| `~/.claude/credentials-rotation.log` | log; contains no tokens. Kept below 5 MB: when it gets there, the oldest lines are dropped and the newest 2.5 MB (about a month with three accounts at one check every 5 minutes) stay |
 | `~/.claude/.credentials.rotation.lock` | single-instance lock |
 | `~/.config/claude-rotate.env` | Linux: share path for the service |
 | `~/.config/.fritz-credentials` | Linux, FRITZ!Box share only: the login `/etc/fstab` uses to mount it |
@@ -230,6 +240,7 @@ Windows: the background copy is `claude-rotatew.exe` (no console window), starte
 ```bash
 go vet ./... && go test -race ./...
 GOOS=windows go build -o /dev/null .    # check that the Windows build still compiles
+pwsh -NoProfile -File install_test.ps1  # test the Windows installer's logic (PowerShell 7 on any system)
 
 # run the cross-PC lock test against a real share (uses made-up accounts in a temporary subfolder)
 CLAUDE_ROTATE_TEST_SHARE_DIR=/mnt/claude-rotate go test -count=1 -run TestShareConcurrentMachinesLoseNothing ./...
@@ -244,3 +255,7 @@ CLAUDE_ROTATE_TEST_SHARE_DIR=/mnt/claude-rotate go test -count=1 -run TestShareC
 | `share.go` | merging and syncing with the network share |
 | `sharelock.go` | the cross-PC lock |
 | `os_unix.go`, `os_windows.go` | single-instance lock and desktop notification per system |
+| `logfile.go` | the size-capped log file |
+| `install.sh` | Linux installer |
+| `install.bat`, `install.ps1` | Windows installer: the wrapper and the work |
+| `install_test.ps1` | tests for `install.ps1` |
