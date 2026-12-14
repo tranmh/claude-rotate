@@ -8,7 +8,7 @@ It is a single Go program with no dependencies outside the standard library.
 
 ## Requirements
 
-- Go 1.27 or newer (to build)
+- Go 1.22 or newer (to build); the `golang-go` package of Ubuntu 24.04 LTS is new enough
 - The `claude` command on `PATH`
 - Linux or Windows. macOS is not supported: Claude Code keeps its credentials in the Keychain there, not in a file.
 
