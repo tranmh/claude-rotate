@@ -193,7 +193,7 @@ Only one copy can run per config directory; a second one exits with an error.
 |---|---|
 | `~/.claude/.credentials.json` | the active credential (owned by Claude Code) |
 | `~/.claude/.credentials.rotation.json` | the pool |
-| `~/.claude/credentials-rotation.log` | log; contains no tokens |
+| `~/.claude/credentials-rotation.log` | log; contains no tokens. Kept below 5 MB: when it gets there, the oldest lines are dropped and the newest 2.5 MB (about three months at one check every 5 minutes) stay |
 | `~/.claude/.credentials.rotation.lock` | single-instance lock |
 | `~/.config/claude-rotate.env` | Linux: share path for the service |
 | `~/.config/.fritz-credentials` | Linux, FRITZ!Box share only: the login `/etc/fstab` uses to mount it |

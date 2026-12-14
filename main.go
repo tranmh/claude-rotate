@@ -68,7 +68,7 @@ func main() {
 	}
 
 	var out io.Writer = os.Stderr
-	logFile, err := os.OpenFile(filepath.Join(*dir, logFileName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	logFile, err := openTrimLog(filepath.Join(*dir, logFileName), logMaxBytes, logKeepBytes)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "claude-rotate: no log file:", err)
 	} else {
