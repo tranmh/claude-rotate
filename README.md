@@ -121,14 +121,14 @@ These steps follow AVM's guides for FRITZ!OS in general; menu names can differ s
 AVM's guides do not cover Linux; this is standard CIFS practice.
 
 1. Install the client: `sudo apt install cifs-utils`
-2. Put the login in a file only you can read, `~/.fritz-credentials` (`chmod 600`):
+2. Put the login in a file only you can read, `~/.config/.fritz-credentials` (`chmod 600`), next to `claude-rotate.env`:
    ```
    username=rotate
    password=...
    ```
 3. Add one line to `/etc/fstab`, replacing `<stick name>` and `<user>`:
    ```
-   //fritz.box/FRITZ.NAS/<stick name>/claude-rotate /mnt/claude-rotate cifs credentials=/home/<user>/.fritz-credentials,uid=<user>,gid=<user>,file_mode=0600,dir_mode=0700,vers=3.0,noserverino,nofail,x-systemd.automount 0 0
+   //fritz.box/FRITZ.NAS/<stick name>/claude-rotate /mnt/claude-rotate cifs credentials=/home/<user>/.config/.fritz-credentials,uid=<user>,gid=<user>,file_mode=0600,dir_mode=0700,vers=3.0,noserverino,nofail,x-systemd.automount 0 0
    ```
 4. Mount it and install:
    ```bash
@@ -176,6 +176,7 @@ Only one copy can run per config directory; a second one exits with an error.
 | `~/.claude/credentials-rotation.log` | log; contains no tokens |
 | `~/.claude/.credentials.rotation.lock` | single-instance lock |
 | `~/.config/claude-rotate.env` | Linux: share path for the service |
+| `~/.config/.fritz-credentials` | Linux, FRITZ!Box share only: the login `/etc/fstab` uses to mount it |
 
 All are created readable by you only. On Windows, replace `~` with `%USERPROFILE%`.
 
