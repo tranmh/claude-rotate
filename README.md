@@ -96,7 +96,7 @@ Each PC rewrites the pool file about every 5 minutes, roughly 290 small writes a
 
 The steps below use a stick. For the built-in storage, skip plugging one in, create the folder on the internal storage, and leave `<stick name>\` out of every path, for example `\\fritz.box\FRITZ.NAS\claude-rotate` and `//fritz.box/FRITZ.NAS/claude-rotate`. Confirm the exact path in Explorer or your file manager first.
 
-These steps follow AVM's guides for FRITZ!OS in general; menu names can differ slightly between models and versions. The rotator's share lock has not yet been run against a FRITZ!Box, so check the log for `share in sync` after the first start.
+These steps follow AVM's guides for FRITZ!OS in general; menu names can differ slightly between models and versions. Syncing and the share lock have been tested from Linux against the built-in storage of a FRITZ!Box 6690 Cable; the Windows and USB stick variants have not. Check the log for `share in sync` after the first start.
 
 ### 1. FRITZ!Box
 
@@ -128,13 +128,17 @@ AVM's guides do not cover Linux; this is standard CIFS practice.
    ```
 3. Add one line to `/etc/fstab`, replacing `<stick name>` and `<user>`:
    ```
-   //fritz.box/FRITZ.NAS/<stick name>/claude-rotate /mnt/claude-rotate cifs credentials=/home/<user>/.fritz-credentials,uid=<user>,gid=<user>,file_mode=0600,dir_mode=0700,vers=3.0,nofail,x-systemd.automount 0 0
+   //fritz.box/FRITZ.NAS/<stick name>/claude-rotate /mnt/claude-rotate cifs credentials=/home/<user>/.fritz-credentials,uid=<user>,gid=<user>,file_mode=0600,dir_mode=0700,vers=3.0,noserverino,nofail,x-systemd.automount 0 0
    ```
 4. Mount it and install:
    ```bash
    sudo mkdir -p /mnt/claude-rotate && sudo mount /mnt/claude-rotate
    ./install.sh /mnt/claude-rotate
    ```
+
+`noserverino` is required. Without it, every file on the share becomes unreadable a few seconds after it is written (`Stale file handle`), and claude-rotate logs `share not usable, working standalone`.
+
+`mount error(2): No such file or directory` means the login worked but the folder does not exist on the FRITZ!Box yet.
 
 If the mount fails with `vers=3.0`, the FRITZ!OS version is too old: SMB 2 and 3 arrived with FRITZ!OS 7.20. Update the firmware instead of falling back to the insecure `vers=1.0`.
 
@@ -202,6 +206,9 @@ Windows: the background copy is `claude-rotatew.exe` (no console window), starte
 ```bash
 go vet ./... && go test -race ./...
 GOOS=windows go build -o /dev/null .    # check that the Windows build still compiles
+
+# run the cross-PC lock test against a real share (uses made-up accounts in a temporary subfolder)
+CLAUDE_ROTATE_TEST_SHARE_DIR=/mnt/claude-rotate go test -count=1 -run TestShareConcurrentMachinesLoseNothing ./...
 ```
 
 | File | Contents |

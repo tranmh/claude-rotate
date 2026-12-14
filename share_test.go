@@ -427,8 +427,19 @@ func TestShareHeldLockSkipsPushButLocalStillWorks(t *testing.T) {
 
 // Many machines push a different account at the same moment. Without the
 // lock, read-merge-write cycles interleave and accounts get lost.
+//
+// Set CLAUDE_ROTATE_TEST_SHARE_DIR to a folder on a real network share to run
+// this against it; the test works in a temporary subfolder with made-up
+// accounts and removes it afterwards.
 func TestShareConcurrentMachinesLoseNothing(t *testing.T) {
 	shareDir := t.TempDir()
+	if real := os.Getenv("CLAUDE_ROTATE_TEST_SHARE_DIR"); real != "" {
+		var err error
+		if shareDir, err = os.MkdirTemp(real, "locktest-"); err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(shareDir)
+	}
 	savePool(shareDir, &Pool{Version: 1})
 	const machines = 12
 	var wg sync.WaitGroup
