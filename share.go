@@ -131,19 +131,19 @@ func cloneEntry(e *Entry) *Entry {
 }
 
 // mergePools merges src into dst and returns the accounts that were new to
-// dst. Per account: the newer credential copy wins, the newer usage figure
+// dst. Per account and organization: the newer credential copy wins, the newer usage figure
 // wins, nothing is ever removed. Merging is idempotent and order-independent,
 // so machines that overwrite each other's share file converge again on their
 // next cycle without any cross-machine locking.
-func mergePools(dst, src *Pool) (added []string) {
+func mergePools(dst, src *Pool) (added []acctKey) {
 	for _, s := range src.Credentials {
 		if s == nil || s.AccountUUID == "" {
 			continue
 		}
-		i := dst.find(s.AccountUUID)
+		i := dst.find(s.key())
 		if i < 0 {
 			dst.Credentials = append(dst.Credentials, cloneEntry(s))
-			added = append(added, s.AccountUUID)
+			added = append(added, s.key())
 			continue
 		}
 		d := dst.Credentials[i]
@@ -200,7 +200,7 @@ func (r *rotator) readShare() (*Pool, bool) {
 func (r *rotator) pull(p, remote *Pool) (push bool) {
 	before, _ := marshalPool(remote)
 	for _, uuid := range mergePools(p, remote) {
-		r.logf("share: received account %s", short(uuid))
+		r.logf("share: received account %s", uuid)
 	}
 	r.purge(p)
 	mergePools(remote, p)

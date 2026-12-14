@@ -81,12 +81,42 @@ type Pool struct {
 	Credentials []*Entry `json:"credentials"`
 }
 
-// short returns a log-friendly account label. It is not a secret.
+// short returns a log-friendly label for an id. It is not a secret.
 func short(uuid string) string {
 	if len(uuid) > 8 {
 		return uuid[:8]
 	}
 	return uuid
+}
+
+// acctKey identifies one pool entry. One account can belong to several
+// organizations, each with its own credential and its own usage limits, so
+// the account id alone is not enough.
+type acctKey struct {
+	Account, Org string
+}
+
+// String returns a log-friendly label such as "81dc3c0d/a19bd524".
+func (k acctKey) String() string {
+	if k.Org == "" {
+		return short(k.Account)
+	}
+	return short(k.Account) + "/" + short(k.Org)
+}
+
+func (m oauthMeta) key() acctKey { return acctKey{m.AccountUUID, m.OrganizationUUID} }
+
+// key falls back to the organization inside the credential itself for an
+// entry that was stored without the organizationUuid field.
+func (e *Entry) key() acctKey {
+	k := acctKey{e.AccountUUID, e.OrganizationUUID}
+	if k.Org == "" {
+		var m oauthMeta
+		if json.Unmarshal(e.OAuth, &m) == nil {
+			k.Org = m.OrganizationUUID
+		}
+	}
+	return k
 }
 
 // readActive returns the claudeAiOauth object of the active credential file.
@@ -199,23 +229,23 @@ func savePool(dir string, p *Pool) error {
 	return atomicWrite(filepath.Join(dir, poolFileName), data)
 }
 
-// find returns the index of the entry for uuid, or -1.
-func (p *Pool) find(uuid string) int {
+// find returns the index of the entry for k, or -1.
+func (p *Pool) find(k acctKey) int {
 	for i, e := range p.Credentials {
-		if e.AccountUUID == uuid {
+		if e != nil && e.key() == k {
 			return i
 		}
 	}
 	return -1
 }
 
-// upsert stores a copy of a credential and reports whether the account is
-// new to the pool. Existing usage figures are kept. Storing a copy with
+// upsert stores a copy of a credential and reports whether the account
+// (in that organization) is new to the pool. Existing usage figures are kept. Storing a copy with
 // different tokens (a refresh or a new login) clears an invalid flag.
 func (p *Pool) upsert(raw json.RawMessage, meta oauthMeta, now time.Time) (added bool) {
-	i := p.find(meta.AccountUUID)
+	i := p.find(meta.key())
 	if i < 0 {
-		p.Credentials = append(p.Credentials, &Entry{AccountUUID: meta.AccountUUID})
+		p.Credentials = append(p.Credentials, &Entry{AccountUUID: meta.AccountUUID, OrganizationUUID: meta.OrganizationUUID})
 		i = len(p.Credentials) - 1
 		added = true
 	}
@@ -250,6 +280,9 @@ func (p *Pool) checkEntries(now time.Time) []*Entry {
 		if err == nil && meta.AccountUUID != e.AccountUUID {
 			err = errors.New("accountUuid does not match the stored credential")
 		}
+		if err == nil && meta.OrganizationUUID != e.key().Org {
+			err = errors.New("organizationUuid does not match the stored credential")
+		}
 		if err != nil {
 			e.markInvalid(err.Error(), now)
 			flagged = append(flagged, e)
@@ -259,18 +292,18 @@ func (p *Pool) checkEntries(now time.Time) []*Entry {
 }
 
 // purgeInvalid deletes entries that have been invalid for longer than maxAge
-// and returns their account ids. maxAge 0 disables purging. Every machine
+// and returns their keys. maxAge 0 disables purging. Every machine
 // applies the same rule after every merge, so a purged entry that a lagging
 // machine brings back is deleted again instead of spreading.
-func (p *Pool) purgeInvalid(now time.Time, maxAge time.Duration) []string {
+func (p *Pool) purgeInvalid(now time.Time, maxAge time.Duration) []acctKey {
 	if maxAge <= 0 {
 		return nil
 	}
-	var removed []string
+	var removed []acctKey
 	kept := p.Credentials[:0]
 	for _, e := range p.Credentials {
 		if e.Invalid && e.InvalidAt != nil && now.Sub(*e.InvalidAt) > maxAge {
-			removed = append(removed, e.AccountUUID)
+			removed = append(removed, e.key())
 			continue
 		}
 		kept = append(kept, e)

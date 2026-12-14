@@ -114,7 +114,7 @@ func TestCheckEntriesFlagsBadCredentialsAndKeepsThem(t *testing.T) {
 }
 
 func TestUpsertClearsInvalid(t *testing.T) {
-	p := &Pool{Credentials: []*Entry{{AccountUUID: "A", OAuth: json.RawMessage(`{}`)}}}
+	p := &Pool{Credentials: []*Entry{{AccountUUID: "A", OrganizationUUID: "org", OAuth: json.RawMessage(`{}`)}}}
 	p.checkEntries(t0)
 	var meta oauthMeta
 	json.Unmarshal(oauth("A"), &meta)

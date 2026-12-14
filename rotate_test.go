@@ -22,6 +22,9 @@ func oauthV(uuid string, v int) json.RawMessage {
 		uuid, v, uuid, v, v, t0.Add(24*time.Hour).UnixMilli(), uuid))
 }
 
+// k is the pool key of test account uuid; every test credential is in "org".
+func k(uuid string) acctKey { return acctKey{uuid, "org"} }
+
 func activeUUID(t *testing.T, dir string) string {
 	t.Helper()
 	_, meta, err := readActive(dir)
@@ -226,8 +229,8 @@ func TestCycleCapturesNewLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := loadPool(f.dir)
-	if len(p.Credentials) != 2 || p.find("Z") != 1 {
-		t.Fatalf("pool = %d entries, Z at %d", len(p.Credentials), p.find("Z"))
+	if len(p.Credentials) != 2 || p.find(k("Z")) != 1 {
+		t.Fatalf("pool = %d entries, Z at %d", len(p.Credentials), p.find(k("Z")))
 	}
 }
 

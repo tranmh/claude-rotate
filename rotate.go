@@ -77,43 +77,43 @@ type rotator struct {
 	shareState string
 }
 
-// capture copies the active credential into the pool and returns its account.
-func (r *rotator) capture(p *Pool) (string, error) {
+// capture copies the active credential into the pool and returns its key.
+func (r *rotator) capture(p *Pool) (acctKey, error) {
 	raw, meta, err := readActive(r.dir)
 	if err != nil {
-		return "", fmt.Errorf("read active credential: %w", err)
+		return acctKey{}, fmt.Errorf("read active credential: %w", err)
 	}
 	// The pool can hold a newer copy of the active account than the
 	// credential file: another machine refreshed it or logged in again and
 	// the share delivered it. Hand that copy to Claude Code.
-	if i := p.find(meta.AccountUUID); i >= 0 && meta.AccountUUID != "" {
+	if i := p.find(meta.key()); i >= 0 && meta.AccountUUID != "" {
 		e := p.Credentials[i]
 		var pm oauthMeta
 		if !e.Invalid && json.Unmarshal(e.OAuth, &pm) == nil && pm.validate(r.now()) == nil && pm.ExpiresAt > meta.ExpiresAt {
 			if r.dryRun {
-				r.logf("dry run: would update the active credential of account %s with the newer copy in the pool", short(e.AccountUUID))
+				r.logf("dry run: would update the active credential of account %s with the newer copy in the pool", e.key())
 			} else {
 				if err := writeActive(r.dir, e.OAuth); err != nil {
-					return "", fmt.Errorf("update active credential: %w", err)
+					return acctKey{}, fmt.Errorf("update active credential: %w", err)
 				}
-				r.logf("updated the active credential of account %s with the newer copy in the pool", short(e.AccountUUID))
-				return e.AccountUUID, nil
+				r.logf("updated the active credential of account %s with the newer copy in the pool", e.key())
+				return e.key(), nil
 			}
 		}
 	}
 	if err := meta.validate(r.now()); err != nil {
-		return "", fmt.Errorf("active credential is not valid: %w", err)
+		return acctKey{}, fmt.Errorf("active credential is not valid: %w", err)
 	}
 	if p.upsert(raw, meta, r.now()) {
-		r.logf("captured new account %s (%s), pool now has %d", short(meta.AccountUUID), meta.SubscriptionType, len(p.Credentials))
+		r.logf("captured new account %s (%s), pool now has %d", meta.key(), meta.SubscriptionType, len(p.Credentials))
 	}
-	return meta.AccountUUID, nil
+	return meta.key(), nil
 }
 
 // purge deletes long-invalid entries from the pool and logs each one.
 func (r *rotator) purge(p *Pool) {
 	for _, uuid := range p.purgeInvalid(r.now(), r.purgeAfter) {
-		r.logf("deleted account %s: invalid for more than %s", short(uuid), r.purgeAfter)
+		r.logf("deleted account %s: invalid for more than %s", uuid, r.purgeAfter)
 	}
 }
 
@@ -126,7 +126,7 @@ func (r *rotator) save(p *Pool) error {
 
 // measureActive measures the active credential, stores the figure on its pool
 // entry and re-captures it, because the CLI may have refreshed the token.
-func (r *rotator) measureActive(ctx context.Context, p *Pool, uuid string) (Usage, error) {
+func (r *rotator) measureActive(ctx context.Context, p *Pool, uuid acctKey) (Usage, error) {
 	u, err := r.measure(ctx)
 	if err != nil {
 		return u, fmt.Errorf("%w: %w", errMeasure, err)
@@ -136,7 +136,7 @@ func (r *rotator) measureActive(ctx context.Context, p *Pool, uuid string) (Usag
 		return u, err
 	}
 	if after != uuid {
-		return u, fmt.Errorf("active account changed from %s to %s during measurement", short(uuid), short(after))
+		return u, fmt.Errorf("active account changed from %s to %s during measurement", uuid, after)
 	}
 	e := p.Credentials[p.find(uuid)]
 	e.Usage = &u
@@ -160,7 +160,7 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 
 	r.syncShare(p)
 	for _, e := range p.checkEntries(r.now()) {
-		r.logf("account %s marked invalid and will not be used: %s", short(e.AccountUUID), e.InvalidReason)
+		r.logf("account %s marked invalid and will not be used: %s", e.key(), e.InvalidReason)
 	}
 	r.purge(p)
 
@@ -172,7 +172,7 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	r.logf("account %s: 5h %d%%, week %d%% (threshold %d%%)", short(active), u.SessionPct, u.WeekPct, r.threshold)
+	r.logf("account %s: 5h %d%%, week %d%% (threshold %d%%)", active, u.SessionPct, u.WeekPct, r.threshold)
 	if score(&u, r.now()) < r.threshold {
 		r.lastWarn = time.Time{}
 		return nil
@@ -187,32 +187,32 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 			continue
 		}
 		if r.dryRun {
-			r.logf("dry run: would switch to account %s", short(e.AccountUUID))
+			r.logf("dry run: would switch to account %s", e.key())
 			return nil
 		}
 		if err := writeActive(r.dir, e.OAuth); err != nil {
-			return fmt.Errorf("switch to account %s: %w", short(e.AccountUUID), err)
+			return fmt.Errorf("switch to account %s: %w", e.key(), err)
 		}
-		current = e.AccountUUID
-		r.logf("switched to account %s, checking its usage", short(e.AccountUUID))
-		cu, err := r.measureActive(ctx, p, e.AccountUUID)
+		current = e.key()
+		r.logf("switched to account %s, checking its usage", e.key())
+		cu, err := r.measureActive(ctx, p, e.key())
 		switch {
 		case err == nil:
 		case errors.Is(err, errMeasure) && !errors.Is(err, errTransient) && ctx.Err() == nil:
 			// The previous account was measured seconds ago, so the CLI and
 			// the network work: this credential is the problem.
 			e.markInvalid(err.Error(), r.now())
-			r.logf("account %s marked invalid and will not be used: %v", short(e.AccountUUID), err)
+			r.logf("account %s marked invalid and will not be used: %v", e.key(), err)
 			continue
 		default:
 			// Nothing learned about this credential; go back to the one that worked.
 			if werr := writeActive(r.dir, orig.OAuth); werr != nil {
-				return errors.Join(err, fmt.Errorf("switch back to account %s: %w", short(active), werr))
+				return errors.Join(err, fmt.Errorf("switch back to account %s: %w", active, werr))
 			}
-			r.logf("switched back to account %s", short(active))
+			r.logf("switched back to account %s", active)
 			return err
 		}
-		r.logf("account %s: 5h %d%%, week %d%%", short(e.AccountUUID), cu.SessionPct, cu.WeekPct)
+		r.logf("account %s: 5h %d%%, week %d%%", e.key(), cu.SessionPct, cu.WeekPct)
 		if score(&cu, r.now()) < r.threshold {
 			r.lastWarn = time.Time{}
 			return nil
@@ -227,18 +227,18 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 		}
 	}
 	be := p.Credentials[lowest(p, p.find(active), r.now())]
-	if be.AccountUUID != current {
+	if be.key() != current {
 		if err := writeActive(r.dir, be.OAuth); err != nil {
-			return fmt.Errorf("switch to account %s: %w", short(be.AccountUUID), err)
+			return fmt.Errorf("switch to account %s: %w", be.key(), err)
 		}
-		r.logf("switched to least-used account %s", short(be.AccountUUID))
-	} else if r.dryRun && be.AccountUUID != active {
-		r.logf("dry run: would switch to least-used account %s", short(be.AccountUUID))
+		r.logf("switched to least-used account %s", be.key())
+	} else if r.dryRun && be.key() != active {
+		r.logf("dry run: would switch to least-used account %s", be.key())
 	}
 	if r.now().Sub(r.lastWarn) >= warnEvery {
 		r.lastWarn = r.now()
 		r.warn(fmt.Sprintf("all %d usable Claude credentials are at or above %d%% (%d invalid); using account %s at %d%%",
-			valid, r.threshold, len(p.Credentials)-valid, short(be.AccountUUID), score(be.Usage, r.now())))
+			valid, r.threshold, len(p.Credentials)-valid, be.key(), score(be.Usage, r.now())))
 	}
 	return nil
 }

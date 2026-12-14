@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestMergePools(t *testing.T) {
 		{AccountUUID: "", OAuth: oauthV("", 1)},
 	}}
 	added := mergePools(dst, src)
-	if len(added) != 1 || added[0] != "E" || len(dst.Credentials) != 5 {
+	if len(added) != 1 || added[0] != k("E") || len(dst.Credentials) != 5 {
 		t.Fatalf("added = %v, total = %d", added, len(dst.Credentials))
 	}
 	a, b, c, d := dst.Credentials[0], dst.Credentials[1], dst.Credentials[2], dst.Credentials[3]
@@ -62,7 +63,7 @@ func TestMergePools(t *testing.T) {
 	src.Credentials = src.Credentials[:5]
 	mergePools(src, dst)
 	for _, e := range dst.Credentials {
-		o := src.Credentials[src.find(e.AccountUUID)]
+		o := src.Credentials[src.find(e.key())]
 		if accessToken(t, o.OAuth) != accessToken(t, e.OAuth) || o.Invalid != e.Invalid {
 			t.Errorf("%s: sides differ after merging both ways", e.AccountUUID)
 		}
@@ -127,10 +128,10 @@ func TestShareInitCreatesFileAndSecondMachinePullsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	local2, _ := loadPool(pc2.dir)
-	if local2.find("A") < 0 || local2.find("B") < 0 {
+	if local2.find(k("A")) < 0 || local2.find(k("B")) < 0 {
 		t.Fatal("machine 2 did not receive account A")
 	}
-	if u := local2.Credentials[local2.find("A")].Usage; u == nil || u.SessionPct != 10 {
+	if u := local2.Credentials[local2.find(k("A"))].Usage; u == nil || u.SessionPct != 10 {
 		t.Fatalf("machine 2 did not receive A's usage: %+v", u)
 	}
 	if activeUUID(t, pc2.dir) != "B" {
@@ -140,7 +141,7 @@ func TestShareInitCreatesFileAndSecondMachinePullsIt(t *testing.T) {
 	if err := pc1.r.cycle(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if local1, _ := loadPool(pc1.dir); local1.find("B") < 0 {
+	if local1, _ := loadPool(pc1.dir); local1.find(k("B")) < 0 {
 		t.Fatal("machine 1 did not receive account B")
 	}
 }
@@ -268,7 +269,7 @@ func TestPurgeInvalidOlderThan60Days(t *testing.T) {
 		{AccountUUID: "invalid-undated", OAuth: oauth("x"), Invalid: true},
 	}}
 	removed := p.purgeInvalid(t0, 60*day)
-	if len(removed) != 1 || removed[0] != "invalid-61d" || len(p.Credentials) != 3 {
+	if len(removed) != 1 || removed[0] != k("invalid-61d") || len(p.Credentials) != 3 {
 		t.Fatalf("removed = %v, kept = %d", removed, len(p.Credentials))
 	}
 	if got := p.purgeInvalid(t0, 0); got != nil {
@@ -286,8 +287,8 @@ func TestCyclePurgesLocallyWithoutShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ = loadPool(f.dir)
-	if p.find("old") >= 0 || p.find("recent") < 0 || p.find("A") < 0 {
-		t.Fatalf("after purge: old=%d recent=%d A=%d", p.find("old"), p.find("recent"), p.find("A"))
+	if p.find(k("old")) >= 0 || p.find(k("recent")) < 0 || p.find(k("A")) < 0 {
+		t.Fatalf("after purge: old=%d recent=%d A=%d", p.find(k("old")), p.find(k("recent")), p.find(k("A")))
 	}
 }
 
@@ -304,10 +305,10 @@ func TestPurgeReachesShareAndIsNotBroughtBackByLaggingMachine(t *testing.T) {
 	}
 	remote, _ := loadPool(shareDir)
 	local, _ := loadPool(pc1.dir)
-	if remote.find("old") >= 0 || local.find("old") >= 0 {
-		t.Fatalf("old invalid entry survived: share=%d local=%d", remote.find("old"), local.find("old"))
+	if remote.find(k("old")) >= 0 || local.find(k("old")) >= 0 {
+		t.Fatalf("old invalid entry survived: share=%d local=%d", remote.find(k("old")), local.find(k("old")))
 	}
-	if remote.find("A") < 0 {
+	if remote.find(k("A")) < 0 {
 		t.Fatal("valid account missing on the share")
 	}
 
@@ -323,10 +324,10 @@ func TestPurgeReachesShareAndIsNotBroughtBackByLaggingMachine(t *testing.T) {
 	}
 	remote, _ = loadPool(shareDir)
 	local2, _ := loadPool(pc2.dir)
-	if remote.find("old") >= 0 || local2.find("old") >= 0 {
+	if remote.find(k("old")) >= 0 || local2.find(k("old")) >= 0 {
 		t.Fatal("lagging machine brought the purged entry back")
 	}
-	if remote.find("B") < 0 {
+	if remote.find(k("B")) < 0 {
 		t.Fatal("lagging machine's own account did not reach the share")
 	}
 }
@@ -416,7 +417,7 @@ func TestShareHeldLockSkipsPushButLocalStillWorks(t *testing.T) {
 	if got := activeUUID(t, f.dir); got != "B" {
 		t.Fatalf("active = %s, want B: rotation must not depend on the share lock", got)
 	}
-	if local, _ := loadPool(f.dir); local.find("Z") < 0 {
+	if local, _ := loadPool(f.dir); local.find(k("Z")) < 0 {
 		t.Fatal("reading from the share should work while it is locked")
 	}
 	after, _ := os.ReadFile(filepath.Join(shareDir, poolFileName))
@@ -464,5 +465,57 @@ func TestShareConcurrentMachinesLoseNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(lockFile(shareDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("lock file left behind")
+	}
+}
+
+// One account in two organizations is two credentials with separate limits:
+// neither may replace the other, however new it is.
+func TestSameAccountInTwoOrganizationsStaysSeparate(t *testing.T) {
+	inOrg := func(org string, v int) (json.RawMessage, oauthMeta) {
+		raw := json.RawMessage(strings.Replace(string(oauthV("A", v)), `"organizationUuid":"org"`, `"organizationUuid":"`+org+`"`, 1))
+		var m oauthMeta
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		return raw, m
+	}
+	raw1, m1 := inOrg("org1", 1)
+	raw2, m2 := inOrg("org2", 9)
+
+	p := &Pool{Version: 1}
+	if !p.upsert(raw1, m1, t0) || !p.upsert(raw2, m2, t0) || len(p.Credentials) != 2 {
+		t.Fatalf("upsert must keep both organizations, pool has %d", len(p.Credentials))
+	}
+	if flagged := p.checkEntries(t0); len(flagged) != 0 {
+		t.Fatalf("flagged %d valid entries", len(flagged))
+	}
+
+	dst := &Pool{Version: 1}
+	dst.upsert(raw1, m1, t0)
+	src := &Pool{Version: 1}
+	src.upsert(raw2, m2, t0)
+	added := mergePools(dst, src)
+	if len(added) != 1 || added[0] != m2.key() || len(dst.Credentials) != 2 {
+		t.Fatalf("added = %v, total = %d", added, len(dst.Credentials))
+	}
+	if got := accessToken(t, dst.Credentials[dst.find(m1.key())].OAuth); got != "at-A-1" {
+		t.Fatalf("org1 credential was replaced by %s", got)
+	}
+
+	// capture must not hand org2's newer copy to a machine logged in to org1.
+	f := newFixture(t, []string{"B"}, nil)
+	if err := writeActive(f.dir, raw1); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePool(f.dir, dst); err != nil {
+		t.Fatal(err)
+	}
+	pool, _ := loadPool(f.dir)
+	got, err := f.r.capture(pool)
+	if err != nil || got != m1.key() {
+		t.Fatalf("capture = %v, %v", got, err)
+	}
+	if _, meta, _ := readActive(f.dir); meta.OrganizationUUID != "org1" || meta.AccessToken != "at-A-1" {
+		t.Fatalf("active credential changed to %s / %s", meta.OrganizationUUID, meta.AccessToken)
 	}
 }

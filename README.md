@@ -69,7 +69,7 @@ claude-rotate -once -share /path/to/share -share-init
 After that, on every check each PC:
 
 - adds the share's accounts to its local pool, and its own accounts to the share;
-- keeps, per account, the most recently refreshed copy and the most recent usage figure;
+- keeps, per account and organization, the most recently refreshed copy and the most recent usage figure;
 - writes a newer copy of its *active* account into `.credentials.json` if another PC produced one.
 
 Details:
