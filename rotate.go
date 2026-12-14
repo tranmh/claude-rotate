@@ -80,6 +80,9 @@ type rotator struct {
 // capture copies the active credential into the pool and returns its key.
 func (r *rotator) capture(p *Pool) (acctKey, error) {
 	raw, meta, err := readActive(r.dir)
+	if errors.Is(err, errNoActive) {
+		return acctKey{}, err
+	}
 	if err != nil {
 		return acctKey{}, fmt.Errorf("read active credential: %w", err)
 	}
@@ -102,12 +105,37 @@ func (r *rotator) capture(p *Pool) (acctKey, error) {
 		}
 	}
 	if err := meta.validate(r.now()); err != nil {
-		return acctKey{}, fmt.Errorf("active credential is not valid: %w", err)
+		return acctKey{}, fmt.Errorf("%w: the active credential is not valid: %v", errNoActive, err)
 	}
 	if p.upsert(raw, meta, r.now()) {
 		r.logf("captured new account %s (%s), pool now has %d", meta.key(), meta.SubscriptionType, len(p.Credentials))
 	}
 	return meta.key(), nil
+}
+
+// bootstrap logs a machine in that has no usable active credential (never
+// logged in, logged out, or its sign-in has expired), using the valid pool
+// entry with the lowest usage; the first such entry wins ties. cause is the
+// error that showed there is nothing to work with.
+func (r *rotator) bootstrap(p *Pool, cause error) (acctKey, error) {
+	var best *Entry
+	for _, e := range p.Credentials {
+		if !e.Invalid && (best == nil || score(e.Usage, r.now()) < score(best.Usage, r.now())) {
+			best = e
+		}
+	}
+	if best == nil {
+		return acctKey{}, fmt.Errorf("%w, and the pool has no usable credential to log in with", cause)
+	}
+	if r.dryRun {
+		r.logf("dry run: would log in with account %s from the pool", best.key())
+		return acctKey{}, cause
+	}
+	if err := writeActive(r.dir, best.OAuth); err != nil {
+		return acctKey{}, fmt.Errorf("log in with account %s: %w", best.key(), err)
+	}
+	r.logf("%v; logged in with account %s from the pool", cause, best.key())
+	return best.key(), nil
 }
 
 // purge deletes long-invalid entries from the pool and logs each one.
@@ -165,6 +193,9 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 	r.purge(p)
 
 	active, err := r.capture(p)
+	if errors.Is(err, errNoActive) {
+		active, err = r.bootstrap(p, err)
+	}
 	if err != nil {
 		return err
 	}

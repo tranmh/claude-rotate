@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -337,5 +338,155 @@ func TestCycleReloginMakesAccountValidAgain(t *testing.T) {
 	p, _ = loadPool(f.dir)
 	if p.Credentials[1].Invalid {
 		t.Fatal("B should be valid again after a fresh capture")
+	}
+}
+
+// A machine with no usable active credential gets the least-used valid pool entry.
+func TestCycleBootstrapsLoggedOutMachine(t *testing.T) {
+	write := func(content string) func(string) error {
+		return func(dir string) error {
+			return os.WriteFile(filepath.Join(dir, activeFileName), []byte(content), 0o600)
+		}
+	}
+	expired := fmt.Sprintf(`{"accessToken":"a","refreshToken":"r","expiresAt":1,"refreshTokenExpiresAt":%d,"accountUuid":"X","organizationUuid":"org"}`, t0.Add(-time.Hour).UnixMilli())
+	for name, logout := range map[string]func(dir string) error{
+		"no file":               func(dir string) error { return os.Remove(filepath.Join(dir, activeFileName)) },
+		"empty file":            write(" \n"),
+		"no key":                write(`{"otherKey":{"keep":true}}`),
+		"null key":              write(`{"claudeAiOauth":null,"otherKey":{"keep":true}}`),
+		"empty credential":      write(`{"claudeAiOauth":{},"otherKey":{"keep":true}}`),
+		"tokens blanked":        write(`{"claudeAiOauth":{"accessToken":"","refreshToken":"","accountUuid":"A"},"otherKey":{"keep":true}}`),
+		"expired refresh token": write(`{"claudeAiOauth":` + expired + `,"otherKey":{"keep":true}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, []string{"A", "B", "C"}, map[string]*Usage{"A": storedAt(50, 50, t0), "B": storedAt(5, 5, t0), "C": storedAt(20, 20, t0)})
+			p, _ := loadPool(f.dir)
+			p.Credentials = append(p.Credentials, invalidSince("bad", t0)) // unmeasured, but must not be chosen
+			savePool(f.dir, p)
+			if err := logout(f.dir); err != nil {
+				t.Fatal(err)
+			}
+			f.real["B"] = pct(6, 6)
+			if err := f.r.cycle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := activeUUID(t, f.dir); got != "B" {
+				t.Fatalf("active = %s, want B", got)
+			}
+			path := filepath.Join(f.dir, activeFileName)
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("active file mode = %v, %v", info.Mode().Perm(), err)
+			}
+			// Other keys of an existing file survive.
+			if data, _ := os.ReadFile(path); name != "no file" && name != "empty file" && !bytes.Contains(data, []byte(`"otherKey":{"keep":true}`)) {
+				t.Fatalf("otherKey lost: %s", data)
+			}
+			p, _ = loadPool(f.dir)
+			if u := p.Credentials[p.find(k("B"))].Usage; u == nil || u.SessionPct != 6 {
+				t.Fatalf("B was not measured after the login: %+v", u)
+			}
+			if p.find(k("X")) >= 0 {
+				t.Fatal("the unusable active credential was captured into the pool")
+			}
+			// The next cycle is an ordinary one.
+			if err := f.r.cycle(context.Background()); err != nil || activeUUID(t, f.dir) != "B" {
+				t.Fatalf("second cycle: %v", err)
+			}
+		})
+	}
+}
+
+// With nothing usable in the pool, or in a dry run, nothing is written.
+func TestCycleLoggedOutWithoutUsableCredential(t *testing.T) {
+	f := newFixture(t, []string{"A"}, nil)
+	p, _ := loadPool(f.dir)
+	p.Credentials = []*Entry{invalidSince("bad", t0)}
+	savePool(f.dir, p)
+	os.Remove(filepath.Join(f.dir, activeFileName))
+	if err := f.r.cycle(context.Background()); !errors.Is(err, errNoActive) {
+		t.Fatalf("err = %v, want errNoActive", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, activeFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("active file must not be created: %v", err)
+	}
+
+	f = newFixture(t, []string{"A"}, nil)
+	os.Remove(filepath.Join(f.dir, activeFileName))
+	f.r.dryRun = true
+	if err := f.r.cycle(context.Background()); !errors.Is(err, errNoActive) {
+		t.Fatalf("dry run err = %v, want errNoActive", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, activeFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry run created the active file: %v", err)
+	}
+	if f.calls != 0 {
+		t.Fatalf("measured %d times without a credential", f.calls)
+	}
+}
+
+// A credential file that cannot be parsed is left alone: its content is unknown.
+func TestCycleLeavesCorruptActiveFileAlone(t *testing.T) {
+	f := newFixture(t, []string{"A", "B"}, nil)
+	path := filepath.Join(f.dir, activeFileName)
+	os.WriteFile(path, []byte(`{"claudeAiOauth":{"accessTok`), 0o600)
+	err := f.r.cycle(context.Background())
+	if err == nil || errors.Is(err, errNoActive) {
+		t.Fatalf("err = %v, want a parse error", err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != `{"claudeAiOauth":{"accessTok` {
+		t.Fatalf("corrupt file was changed: %s", data)
+	}
+}
+
+// A fresh machine takes its login from the share: share -> pool -> credential file.
+func TestCycleBootstrapsFromShare(t *testing.T) {
+	shareDir := t.TempDir()
+	savePool(shareDir, &Pool{Version: 1, Credentials: []*Entry{
+		{AccountUUID: "A", OAuth: oauth("A"), Usage: storedAt(40, 40, t0.Add(-time.Minute))},
+		{AccountUUID: "B", OAuth: oauth("B"), Usage: storedAt(10, 10, t0.Add(-time.Minute))},
+	}})
+	f := newFixture(t, []string{"Z"}, nil)
+	os.Remove(filepath.Join(f.dir, activeFileName))
+	os.Remove(filepath.Join(f.dir, poolFileName))
+	f.r.share = newShare(shareDir, false, time.Second)
+	f.real["B"] = pct(11, 11)
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := activeUUID(t, f.dir); got != "B" {
+		t.Fatalf("active = %s, want B", got)
+	}
+	local, _ := loadPool(f.dir)
+	remote, _ := loadPool(shareDir)
+	if len(local.Credentials) != 2 || remote.Credentials[remote.find(k("B"))].Usage.SessionPct != 11 {
+		t.Fatalf("local has %d entries; share usage of B not updated", len(local.Credentials))
+	}
+
+	// Share unreachable and nothing local: stay logged out, without error noise beyond errNoActive.
+	g := newFixture(t, []string{"Z"}, nil)
+	os.Remove(filepath.Join(g.dir, activeFileName))
+	os.Remove(filepath.Join(g.dir, poolFileName))
+	g.r.share = newShare(filepath.Join(t.TempDir(), "missing"), false, time.Second)
+	if err := g.r.cycle(context.Background()); !errors.Is(err, errNoActive) {
+		t.Fatalf("err = %v, want errNoActive", err)
+	}
+}
+
+// If the credential the machine was logged in with does not work, the cycle
+// fails and the machine keeps it; the pool entry is not condemned on that
+// evidence alone, because an outage looks the same.
+func TestBootstrapKeepsCredentialWhenMeasurementFails(t *testing.T) {
+	f := newFixture(t, []string{"A", "B"}, map[string]*Usage{"A": storedAt(50, 50, t0)})
+	os.Remove(filepath.Join(f.dir, activeFileName))
+	// f.real has no entry for B, so measuring it fails.
+	if err := f.r.cycle(context.Background()); !errors.Is(err, errMeasure) {
+		t.Fatalf("err = %v, want errMeasure", err)
+	}
+	if got := activeUUID(t, f.dir); got != "B" {
+		t.Fatalf("active = %s, want B", got)
+	}
+	if p, _ := loadPool(f.dir); p.Credentials[p.find(k("B"))].Invalid {
+		t.Fatal("B was marked invalid")
 	}
 }

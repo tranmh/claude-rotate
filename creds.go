@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,20 +120,31 @@ func (e *Entry) key() acctKey {
 	return k
 }
 
+// errNoActive means this machine has nothing to work with: the active
+// credential file does not exist, holds no credential, or holds one that
+// cannot be used. A file that cannot be read or parsed is a different error.
+var errNoActive = errors.New("no usable active credential")
+
 // readActive returns the claudeAiOauth object of the active credential file.
 func readActive(dir string) (json.RawMessage, oauthMeta, error) {
 	var meta oauthMeta
 	data, err := os.ReadFile(filepath.Join(dir, activeFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, meta, fmt.Errorf("%w: %s does not exist", errNoActive, activeFileName)
+	}
 	if err != nil {
 		return nil, meta, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, meta, fmt.Errorf("%w: %s is empty", errNoActive, activeFileName)
 	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil {
 		return nil, meta, fmt.Errorf("%s: %w", activeFileName, err)
 	}
 	raw, ok := top[oauthKey]
-	if !ok {
-		return nil, meta, fmt.Errorf("%s: no %q key", activeFileName, oauthKey)
+	if !ok || string(bytes.TrimSpace(raw)) == "null" {
+		return nil, meta, fmt.Errorf("%w: %s has no %q key", errNoActive, activeFileName, oauthKey)
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, meta, fmt.Errorf("%s: %w", activeFileName, err)
@@ -145,11 +157,11 @@ func readActive(dir string) (json.RawMessage, oauthMeta, error) {
 func writeActive(dir string, raw json.RawMessage) error {
 	path := filepath.Join(dir, activeFileName)
 	top := map[string]json.RawMessage{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, &top); err != nil {
 			return fmt.Errorf("%s: %w", activeFileName, err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	top[oauthKey] = raw

@@ -58,6 +58,25 @@ A credential that fails stays in the pool marked `"invalid": true` with a reason
 
 A sign-in lasts about a month (the access token 8 hours, renewed automatically; the sign-in end date is fixed), so each account needs a fresh `/login` roughly monthly.
 
+### A PC that is not logged in
+
+If there is no usable active credential, claude-rotate logs the PC in with the least-used valid account in the pool, then measures it as usual. A new PC that is set up with the share therefore needs no `/login` of its own: the first check copies the share into the local pool and the pool's best account into `.credentials.json`.
+
+This happens when:
+
+- `~/.claude` or `.credentials.json` does not exist (Claude Code was never started or never logged in);
+- `.credentials.json` is empty, or has no `claudeAiOauth` entry, or an empty one;
+- the active credential fails the structure check above, for example because its refresh token has expired.
+
+The log line names the reason and the account, for example `no usable active credential: .credentials.json does not exist; logged in with account 8fd66472/54c391ef from the pool`.
+
+It does not happen when:
+
+- the pool has no valid account (nothing local and the share is empty or unreachable): the error is logged and the next check tries again;
+- `.credentials.json` exists but is not valid JSON: its content is unknown, so it is left alone and the error is logged. Delete the file to let claude-rotate log in.
+
+A `/logout` is undone at the next check. Stop the service if you want the PC to stay logged out.
+
 ## Sharing the pool between PCs
 
 Point every PC at the same folder on a network share, either with the installer argument or with the `CLAUDE_ROTATE_SHARE` environment variable. Then create the pool file on the share once, from one PC, with the background copy stopped:
@@ -71,6 +90,7 @@ After that, on every check each PC:
 - adds the share's accounts to its local pool, and its own accounts to the share;
 - keeps, per account and organization, the most recently refreshed copy and the most recent usage figure;
 - writes a newer copy of its *active* account into `.credentials.json` if another PC produced one.
+- logs itself in from the pool if nobody is logged in on that PC (see [A PC that is not logged in](#a-pc-that-is-not-logged-in)), so a new PC needs the share but no `/login`.
 
 Details:
 
@@ -200,6 +220,9 @@ Windows: the background copy is `claude-rotatew.exe` (no console window), starte
 - The account name and email shown in Claude Code come from `~/.claude.json`, which claude-rotate does not touch, so the display can lag behind the active account.
 - If the *active* account's usage check fails, a rejected sign-in cannot be told from a network outage, so claude-rotate logs the error and retries instead of switching.
 - If the same account is active on two PCs at once and one refreshes its token, the other may hold an outdated token until its next sync.
+- A PC that was logged in from the pool keeps that account even if its first usage check fails: with no account that worked a moment earlier, a rejected sign-in cannot be told from an outage. Run `/login` there if the error persists.
+- Several PCs that log themselves in from the pool at the same moment pick the same least-used account. They spread out only once its usage reaches the threshold.
+- A PC is logged in from the pool according to last-known usage figures, which can be out of date for accounts that are active elsewhere.
 - The usage figures are parsed from the text of `claude -p "/usage"`. If that text changes, checks fail with a logged error and no switching happens.
 
 ## Development

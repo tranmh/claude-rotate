@@ -51,6 +51,13 @@ func main() {
 		os.Exit(2)
 	}
 
+	// Claude Code creates the directory on its first start; on a machine
+	// where it has never run, the rotator may be first.
+	if err := os.MkdirAll(*dir, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "claude-rotate:", err)
+		os.Exit(1)
+	}
+
 	// Only one rotator may run per config directory.
 	if err := lockSingle(filepath.Join(*dir, lockFileName)); errors.Is(err, errAlreadyRunning) {
 		fmt.Fprintln(os.Stderr, "claude-rotate: another instance is already running for", *dir)
