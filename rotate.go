@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -138,6 +139,50 @@ func (r *rotator) bootstrap(p *Pool, cause error) (acctKey, error) {
 	return best.key(), nil
 }
 
+// ago formats the age of a measurement for the log.
+func ago(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+}
+
+// logUsage writes one line with the last-known usage of every account in the
+// pool, so the log file shows how usage develops over time. Only the active
+// account was measured in this cycle; the other figures come from earlier
+// cycles or, through the share, from the machines those accounts are active on.
+func (r *rotator) logUsage(p *Pool) {
+	if len(p.Credentials) == 0 {
+		return
+	}
+	var active acctKey
+	if _, meta, err := readActive(r.dir); err == nil {
+		active = meta.key()
+	}
+	parts := make([]string, 0, len(p.Credentials))
+	for _, e := range p.Credentials {
+		s := e.key().String()
+		if e.Usage == nil {
+			s += " not measured yet"
+		} else {
+			s += fmt.Sprintf(" 5h %d%% week %d%% (%s)", e.Usage.SessionPct, e.Usage.WeekPct, ago(r.now().Sub(e.Usage.MeasuredAt)))
+		}
+		if e.key() == active {
+			s += " active"
+		}
+		if e.Invalid {
+			s += " invalid"
+		}
+		parts = append(parts, s)
+	}
+	r.logf("usage: %s", strings.Join(parts, " | "))
+}
+
 // purge deletes long-invalid entries from the pool and logs each one.
 func (r *rotator) purge(p *Pool) {
 	for _, uuid := range p.purgeInvalid(r.now(), r.purgeAfter) {
@@ -181,6 +226,7 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 	// Whatever happens, keep what was captured and measured.
 	defer func() {
 		r.syncShare(p)
+		r.logUsage(p)
 		if serr := r.save(p); serr != nil {
 			err = errors.Join(err, fmt.Errorf("save pool: %w", serr))
 		}

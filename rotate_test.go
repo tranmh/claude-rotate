@@ -490,3 +490,46 @@ func TestBootstrapKeepsCredentialWhenMeasurementFails(t *testing.T) {
 		t.Fatal("B was marked invalid")
 	}
 }
+
+// Every cycle logs the last-known usage of all accounts on one line.
+func TestCycleLogsUsageOfAllAccounts(t *testing.T) {
+	f := newFixture(t, []string{"A", "B", "C"}, map[string]*Usage{
+		"A": storedAt(1, 1, t0.Add(-time.Hour)),
+		"B": storedAt(40, 60, t0.Add(-90*time.Minute)),
+	})
+	p, _ := loadPool(f.dir)
+	p.Credentials = append(p.Credentials, invalidSince("bad", t0.Add(-3*24*time.Hour)))
+	p.Credentials[3].Usage = storedAt(100, 100, t0.Add(-3*24*time.Hour))
+	savePool(f.dir, p)
+	var lines []string
+	f.r.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	f.real["A"] = pct(12, 34)
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := "usage: A/org 5h 12% week 34% (now) active | B/org 5h 40% week 60% (1h ago) | C/org not measured yet | bad/org 5h 100% week 100% (3d ago) invalid"
+	if got := lines[len(lines)-1]; got != want {
+		t.Fatalf("last log line:\n got %q\nwant %q", got, want)
+	}
+
+	// Also when the cycle fails, with the figures known so far.
+	lines = nil
+	delete(f.real, "A")
+	if err := f.r.cycle(context.Background()); err == nil {
+		t.Fatal("cycle should fail without a measurement")
+	}
+	if got := lines[len(lines)-1]; got != want {
+		t.Fatalf("after a failed cycle:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestAgo(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0: "now", 59 * time.Second: "now", time.Minute: "1m ago", 59 * time.Minute: "59m ago",
+		time.Hour: "1h ago", 47 * time.Hour: "47h ago", 48 * time.Hour: "2d ago", 10 * 24 * time.Hour: "10d ago",
+	} {
+		if got := ago(d); got != want {
+			t.Errorf("ago(%s) = %q, want %q", d, got, want)
+		}
+	}
+}
