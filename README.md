@@ -81,18 +81,31 @@ Details:
 
 **Security:** the share file contains the refresh tokens of every account. Anyone who can read that folder has full access to those accounts. Restrict the folder to yourself.
 
-## Example: a USB stick on a FRITZ!Box
+## Example: a FRITZ!Box as the share
 
-A USB stick plugged into a FRITZ!Box can serve as the share. These steps follow AVM's guides for FRITZ!OS in general; menu names can differ slightly between models and versions. The rotator's share lock has not yet been run against a FRITZ!Box, so check the log for `share in sync` after the first start.
+A FRITZ!Box can serve as the share, either on a USB stick plugged into it or on its built-in storage. The pool file is only a few kilobytes, so either has room.
+
+| | USB stick | Built-in storage |
+|---|---|---|
+| Extra hardware | a stick | none |
+| Path | `FRITZ.NAS\<stick name>\claude-rotate` | `FRITZ.NAS\claude-rotate` |
+| Wear | on the stick, which is replaceable | on the router's own flash, which is not |
+| Factory reset of the box | stick is untouched | may erase the folder; run `-share-init` again |
+
+Each PC rewrites the pool file about every 5 minutes, roughly 290 small writes a day per PC. That is little, but it is the reason to prefer a stick. Not every FRITZ!Box has built-in storage; **Home Network → USB / Storage** lists it with its size if yours does (the 6690 Cable is reported to have about 3.4 GB).
+
+The steps below use a stick. For the built-in storage, skip plugging one in, create the folder on the internal storage, and leave `<stick name>\` out of every path, for example `\\fritz.box\FRITZ.NAS\claude-rotate` and `//fritz.box/FRITZ.NAS/claude-rotate`. Confirm the exact path in Explorer or your file manager first.
+
+These steps follow AVM's guides for FRITZ!OS in general; menu names can differ slightly between models and versions. The rotator's share lock has not yet been run against a FRITZ!Box, so check the log for `share in sync` after the first start.
 
 ### 1. FRITZ!Box
 
-1. Plug the stick into a USB port on the box.
+1. Plug the stick into a USB port on the box (not needed for the built-in storage).
 2. Open `http://fritz.box` and go to **Home Network → USB / Storage** (on some versions **Storage (NAS)**).
 3. On the **Home Network Sharing** tab, enable **Access via network drive (SMB)**.
 4. Under **System → FRITZ!Box Users**, create a dedicated user, for example `rotate`, with a strong password.
-5. For that user, enable **Access to NAS contents** and add one directory on the stick with read and write permission. Leave **Access from the internet allowed** off.
-6. Create a folder on the stick for the pool, for example `claude-rotate`.
+5. For that user, enable **Access to NAS contents** and add one directory on the stick (or the internal storage) with read and write permission. Leave **Access from the internet allowed** off.
+6. Create a folder there for the pool, for example `claude-rotate`.
 
 ### 2. Each Windows PC
 
@@ -132,7 +145,7 @@ From one PC, with the background copy stopped, run the `-share-init` command the
 ### Limits of this setup
 
 - **Home network only.** The FRITZ!Box offers its storage over the internet through the browser or FTP, not as a network drive. A PC outside the house needs the FRITZ!Box VPN (WireGuard) to see the share.
-- **The stick is not encrypted.** It holds the sign-in tokens of every account. Anyone who pulls the stick, or knows the `rotate` password, has full access to them.
+- **Nothing is encrypted.** The stick or the internal storage holds the sign-in tokens of every account. Anyone who pulls the stick, or knows the `rotate` password, has full access to them.
 
 ## Options
 
