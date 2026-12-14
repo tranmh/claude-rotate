@@ -1,0 +1,73 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+// Output of `claude -p "/usage"` captured from Claude Code 2.1.346.
+const sampleUsage = `You are currently using your subscription to power your Claude Code usage
+
+Current session: 2% used · 30m of 5h · resets Dec 14, 11:20am (Europe/Berlin)
+Current week (all models): 13% used · day 2 of 7 · resets Dec 19, 10pm (Europe/Berlin)
+Current week (Fable): 14% used · resets Dec 19, 10pm (Europe/Berlin)
+
+What's contributing to your usage?
+Approximate · sessions on this machine only · shares overlap
+
+Last 24h · 1363 requests · 3 sessions
+  83%  Check which model "general-purpose" subagents use
+`
+
+func TestParseUsage(t *testing.T) {
+	u, err := parseUsage(sampleUsage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.SessionPct != 2 || u.WeekPct != 14 {
+		t.Fatalf("got session %d, week %d; want 2, 14", u.SessionPct, u.WeekPct)
+	}
+	if u.SessionResets != "Dec 14, 11:20am (Europe/Berlin)" || u.WeekResets != "Dec 19, 10pm (Europe/Berlin)" {
+		t.Fatalf("resets = %q / %q", u.SessionResets, u.WeekResets)
+	}
+}
+
+func TestParseUsageColoursAndCRLF(t *testing.T) {
+	u, err := parseUsage("\x1b[1mCurrent session: 100% used\x1b[0m\r\n  Current week (all models): 7% used\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.SessionPct != 100 || u.WeekPct != 7 {
+		t.Fatalf("got %d / %d", u.SessionPct, u.WeekPct)
+	}
+}
+
+func TestParseUsageRejectsIncompleteOutput(t *testing.T) {
+	for _, out := range []string{
+		"",
+		"Not logged in",
+		"Current session: 2% used",
+		"Current week (all models): 13% used",
+		"  83%  Check which model",
+	} {
+		if _, err := parseUsage(out); err == nil {
+			t.Errorf("parseUsage(%q): want error", out)
+		}
+	}
+}
+
+func TestScore(t *testing.T) {
+	if score(nil, t0) != 0 {
+		t.Fatal("never measured should score 0")
+	}
+	u := &Usage{SessionPct: 95, WeekPct: 40, MeasuredAt: t0}
+	if got := score(u, t0.Add(time.Hour)); got != 95 {
+		t.Fatalf("fresh = %d", got)
+	}
+	if got := score(u, t0.Add(6*time.Hour)); got != 40 {
+		t.Fatalf("after 5h window = %d", got)
+	}
+	if got := score(u, t0.Add(8*24*time.Hour)); got != 0 {
+		t.Fatalf("after week window = %d", got)
+	}
+}

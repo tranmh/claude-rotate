@@ -1,0 +1,280 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+const (
+	activeFileName = ".credentials.json"
+	poolFileName   = ".credentials.rotation.json"
+	lockFileName   = ".credentials.rotation.lock"
+	logFileName    = "credentials-rotation.log"
+	oauthKey       = "claudeAiOauth"
+)
+
+// oauthMeta holds the few fields of the claudeAiOauth object the rotator
+// needs. The object itself is always carried around verbatim.
+type oauthMeta struct {
+	AccessToken           string  `json:"accessToken"`
+	RefreshToken          string  `json:"refreshToken"`
+	ExpiresAt             float64 `json:"expiresAt"`             // access token expiry, ms since epoch
+	RefreshTokenExpiresAt float64 `json:"refreshTokenExpiresAt"` // ms since epoch, 0 if absent
+	SubscriptionType      string  `json:"subscriptionType"`
+	AccountUUID           string  `json:"accountUuid"`
+	OrganizationUUID      string  `json:"organizationUuid"`
+}
+
+// validate reports why a credential cannot be used, or nil if it can.
+func (m oauthMeta) validate(now time.Time) error {
+	switch {
+	case m.AccessToken == "":
+		return errors.New("accessToken is empty")
+	case m.RefreshToken == "":
+		return errors.New("refreshToken is empty")
+	case m.AccountUUID == "":
+		return errors.New("accountUuid is empty")
+	case m.RefreshTokenExpiresAt != 0 && int64(m.RefreshTokenExpiresAt) <= now.UnixMilli():
+		return errors.New("refresh token has expired")
+	}
+	return nil
+}
+
+// Usage is the last measurement taken for one credential.
+type Usage struct {
+	SessionPct    int       `json:"sessionPct"`
+	WeekPct       int       `json:"weekPct"`
+	SessionResets string    `json:"sessionResets,omitempty"`
+	WeekResets    string    `json:"weekResets,omitempty"`
+	MeasuredAt    time.Time `json:"measuredAt"`
+}
+
+// Entry is one credential in the rotation pool.
+type Entry struct {
+	AccountUUID      string          `json:"accountUuid"`
+	OrganizationUUID string          `json:"organizationUuid,omitempty"`
+	SubscriptionType string          `json:"subscriptionType,omitempty"`
+	CapturedAt       time.Time       `json:"capturedAt"`
+	OAuth            json.RawMessage `json:"claudeAiOauth"`
+	Usage            *Usage          `json:"usage,omitempty"`
+
+	// An invalid entry stays in the file but is never activated. It becomes
+	// valid again when the account is captured afresh (after a new /login).
+	Invalid       bool       `json:"invalid,omitempty"`
+	InvalidReason string     `json:"invalidReason,omitempty"`
+	InvalidAt     *time.Time `json:"invalidAt,omitempty"`
+}
+
+// markInvalid flags the entry so the rotator will not use it.
+func (e *Entry) markInvalid(reason string, now time.Time) {
+	at := now.UTC()
+	e.Invalid, e.InvalidReason, e.InvalidAt = true, reason, &at
+}
+
+// Pool is the content of .credentials.rotation.json.
+type Pool struct {
+	Version     int      `json:"version"`
+	Credentials []*Entry `json:"credentials"`
+}
+
+// short returns a log-friendly account label. It is not a secret.
+func short(uuid string) string {
+	if len(uuid) > 8 {
+		return uuid[:8]
+	}
+	return uuid
+}
+
+// readActive returns the claudeAiOauth object of the active credential file.
+func readActive(dir string) (json.RawMessage, oauthMeta, error) {
+	var meta oauthMeta
+	data, err := os.ReadFile(filepath.Join(dir, activeFileName))
+	if err != nil {
+		return nil, meta, err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return nil, meta, fmt.Errorf("%s: %w", activeFileName, err)
+	}
+	raw, ok := top[oauthKey]
+	if !ok {
+		return nil, meta, fmt.Errorf("%s: no %q key", activeFileName, oauthKey)
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, meta, fmt.Errorf("%s: %w", activeFileName, err)
+	}
+	return raw, meta, nil
+}
+
+// writeActive replaces only the claudeAiOauth key of the active credential
+// file and keeps every other top-level key.
+func writeActive(dir string, raw json.RawMessage) error {
+	path := filepath.Join(dir, activeFileName)
+	top := map[string]json.RawMessage{}
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &top); err != nil {
+			return fmt.Errorf("%s: %w", activeFileName, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	top[oauthKey] = raw
+	data, err := json.Marshal(top)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, data)
+}
+
+// atomicWrite writes data to path with mode 600 through a temp file and a
+// rename, so readers never see a half-written file.
+func atomicWrite(path string, data []byte) error {
+	return atomicWriteIf(path, data, nil)
+}
+
+// atomicWriteIf is atomicWrite with a last check just before the file is put
+// in place; if check fails nothing changes.
+func atomicWriteIf(path string, data []byte, check func() error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-rotation-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	// CreateTemp already creates the file with mode 600.
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return os.Rename(tmpName, path)
+}
+
+func loadPool(dir string) (*Pool, error) {
+	p := &Pool{Version: 1}
+	data, err := os.ReadFile(filepath.Join(dir, poolFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, p); err != nil {
+		return nil, fmt.Errorf("%s: %w", poolFileName, err)
+	}
+	if p.Version == 0 {
+		p.Version = 1
+	}
+	return p, nil
+}
+
+func marshalPool(p *Pool) ([]byte, error) {
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+func savePool(dir string, p *Pool) error {
+	data, err := marshalPool(p)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(filepath.Join(dir, poolFileName), data)
+}
+
+// find returns the index of the entry for uuid, or -1.
+func (p *Pool) find(uuid string) int {
+	for i, e := range p.Credentials {
+		if e.AccountUUID == uuid {
+			return i
+		}
+	}
+	return -1
+}
+
+// upsert stores a copy of a credential and reports whether the account is
+// new to the pool. Existing usage figures are kept. Storing a copy with
+// different tokens (a refresh or a new login) clears an invalid flag.
+func (p *Pool) upsert(raw json.RawMessage, meta oauthMeta, now time.Time) (added bool) {
+	i := p.find(meta.AccountUUID)
+	if i < 0 {
+		p.Credentials = append(p.Credentials, &Entry{AccountUUID: meta.AccountUUID})
+		i = len(p.Credentials) - 1
+		added = true
+	}
+	e := p.Credentials[i]
+	var old oauthMeta
+	json.Unmarshal(e.OAuth, &old)
+	if !added && old.AccessToken == meta.AccessToken && old.RefreshToken == meta.RefreshToken {
+		return false
+	}
+	e.OrganizationUUID = meta.OrganizationUUID
+	e.SubscriptionType = meta.SubscriptionType
+	e.CapturedAt = now.UTC()
+	e.OAuth = append(json.RawMessage(nil), raw...)
+	e.Invalid, e.InvalidReason, e.InvalidAt = false, "", nil
+	return added
+}
+
+// checkEntries flags every stored credential that fails the structural
+// checks (unreadable, missing token or account id, refresh token expired) and
+// returns the entries it newly flagged.
+func (p *Pool) checkEntries(now time.Time) []*Entry {
+	var flagged []*Entry
+	for _, e := range p.Credentials {
+		if e.Invalid {
+			continue
+		}
+		var meta oauthMeta
+		err := json.Unmarshal(e.OAuth, &meta)
+		if err == nil {
+			err = meta.validate(now)
+		}
+		if err == nil && meta.AccountUUID != e.AccountUUID {
+			err = errors.New("accountUuid does not match the stored credential")
+		}
+		if err != nil {
+			e.markInvalid(err.Error(), now)
+			flagged = append(flagged, e)
+		}
+	}
+	return flagged
+}
+
+// purgeInvalid deletes entries that have been invalid for longer than maxAge
+// and returns their account ids. maxAge 0 disables purging. Every machine
+// applies the same rule after every merge, so a purged entry that a lagging
+// machine brings back is deleted again instead of spreading.
+func (p *Pool) purgeInvalid(now time.Time, maxAge time.Duration) []string {
+	if maxAge <= 0 {
+		return nil
+	}
+	var removed []string
+	kept := p.Credentials[:0]
+	for _, e := range p.Credentials {
+		if e.Invalid && e.InvalidAt != nil && now.Sub(*e.InvalidAt) > maxAge {
+			removed = append(removed, e.AccountUUID)
+			continue
+		}
+		kept = append(kept, e)
+	}
+	p.Credentials = kept
+	return removed
+}

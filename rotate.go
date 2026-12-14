@@ -1,0 +1,244 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// errMeasure marks a failure of the usage measurement itself, as opposed to
+// a failure to read or store credentials around it.
+var errMeasure = errors.New("measure usage")
+
+const (
+	sessionWindow = 5 * time.Hour
+	weekWindow    = 7 * 24 * time.Hour
+	warnEvery     = time.Hour
+)
+
+// score is the figure compared with the threshold: the higher of the 5-hour
+// and weekly percentages. A stored figure older than its own window has
+// reset since, so it counts as 0; so does a credential never measured.
+func score(u *Usage, now time.Time) int {
+	if u == nil {
+		return 0
+	}
+	s, w := u.SessionPct, u.WeekPct
+	age := now.Sub(u.MeasuredAt)
+	if age > sessionWindow {
+		s = 0
+	}
+	if age > weekWindow {
+		w = 0
+	}
+	return max(s, w)
+}
+
+// candidates lists the other pool indexes in rotation order: the entries
+// after the active one, wrapping around to the start.
+func candidates(n, active int) []int {
+	var out []int
+	for step := 1; step < n; step++ {
+		out = append(out, (active+step)%n)
+	}
+	return out
+}
+
+// lowest returns the index of the valid entry with the lowest score; the
+// active entry wins ties.
+func lowest(p *Pool, active int, now time.Time) int {
+	best := active
+	for _, i := range candidates(len(p.Credentials), active) {
+		if p.Credentials[i].Invalid {
+			continue
+		}
+		if score(p.Credentials[i].Usage, now) < score(p.Credentials[best].Usage, now) {
+			best = i
+		}
+	}
+	return best
+}
+
+type rotator struct {
+	dir       string
+	threshold int
+	dryRun    bool
+	measure   measureFunc
+	now       func() time.Time
+	logf      func(format string, args ...any)
+	warn      func(msg string) // called when every credential is exhausted
+	lastWarn  time.Time
+
+	purgeAfter time.Duration // delete entries invalid for longer than this; 0 = never
+
+	share      *share // nil when no network share is configured
+	shareState string
+}
+
+// capture copies the active credential into the pool and returns its account.
+func (r *rotator) capture(p *Pool) (string, error) {
+	raw, meta, err := readActive(r.dir)
+	if err != nil {
+		return "", fmt.Errorf("read active credential: %w", err)
+	}
+	// The pool can hold a newer copy of the active account than the
+	// credential file: another machine refreshed it or logged in again and
+	// the share delivered it. Hand that copy to Claude Code.
+	if i := p.find(meta.AccountUUID); i >= 0 && meta.AccountUUID != "" {
+		e := p.Credentials[i]
+		var pm oauthMeta
+		if !e.Invalid && json.Unmarshal(e.OAuth, &pm) == nil && pm.validate(r.now()) == nil && pm.ExpiresAt > meta.ExpiresAt {
+			if r.dryRun {
+				r.logf("dry run: would update the active credential of account %s with the newer copy in the pool", short(e.AccountUUID))
+			} else {
+				if err := writeActive(r.dir, e.OAuth); err != nil {
+					return "", fmt.Errorf("update active credential: %w", err)
+				}
+				r.logf("updated the active credential of account %s with the newer copy in the pool", short(e.AccountUUID))
+				return e.AccountUUID, nil
+			}
+		}
+	}
+	if err := meta.validate(r.now()); err != nil {
+		return "", fmt.Errorf("active credential is not valid: %w", err)
+	}
+	if p.upsert(raw, meta, r.now()) {
+		r.logf("captured new account %s (%s), pool now has %d", short(meta.AccountUUID), meta.SubscriptionType, len(p.Credentials))
+	}
+	return meta.AccountUUID, nil
+}
+
+// purge deletes long-invalid entries from the pool and logs each one.
+func (r *rotator) purge(p *Pool) {
+	for _, uuid := range p.purgeInvalid(r.now(), r.purgeAfter) {
+		r.logf("deleted account %s: invalid for more than %s", short(uuid), r.purgeAfter)
+	}
+}
+
+func (r *rotator) save(p *Pool) error {
+	if r.dryRun {
+		return nil
+	}
+	return savePool(r.dir, p)
+}
+
+// measureActive measures the active credential, stores the figure on its pool
+// entry and re-captures it, because the CLI may have refreshed the token.
+func (r *rotator) measureActive(ctx context.Context, p *Pool, uuid string) (Usage, error) {
+	u, err := r.measure(ctx)
+	if err != nil {
+		return u, fmt.Errorf("%w: %w", errMeasure, err)
+	}
+	after, err := r.capture(p)
+	if err != nil {
+		return u, err
+	}
+	if after != uuid {
+		return u, fmt.Errorf("active account changed from %s to %s during measurement", short(uuid), short(after))
+	}
+	e := p.Credentials[p.find(uuid)]
+	e.Usage = &u
+	e.Invalid, e.InvalidReason, e.InvalidAt = false, "", nil // it just worked
+	return u, nil
+}
+
+// cycle runs one capture / measure / rotate pass.
+func (r *rotator) cycle(ctx context.Context) (err error) {
+	p, err := loadPool(r.dir)
+	if err != nil {
+		return err
+	}
+	// Whatever happens, keep what was captured and measured.
+	defer func() {
+		r.syncShare(p)
+		if serr := r.save(p); serr != nil {
+			err = errors.Join(err, fmt.Errorf("save pool: %w", serr))
+		}
+	}()
+
+	r.syncShare(p)
+	for _, e := range p.checkEntries(r.now()) {
+		r.logf("account %s marked invalid and will not be used: %s", short(e.AccountUUID), e.InvalidReason)
+	}
+	r.purge(p)
+
+	active, err := r.capture(p)
+	if err != nil {
+		return err
+	}
+	u, err := r.measureActive(ctx, p, active)
+	if err != nil {
+		return err
+	}
+	r.logf("account %s: 5h %d%%, week %d%% (threshold %d%%)", short(active), u.SessionPct, u.WeekPct, r.threshold)
+	if score(&u, r.now()) < r.threshold {
+		r.lastWarn = time.Time{}
+		return nil
+	}
+
+	// Rotate: try the following valid entries in order until one is below
+	// the threshold. current is the account written to the credential file.
+	orig, current := p.Credentials[p.find(active)], active
+	for _, i := range candidates(len(p.Credentials), p.find(active)) {
+		e := p.Credentials[i]
+		if e.Invalid || score(e.Usage, r.now()) >= r.threshold {
+			continue
+		}
+		if r.dryRun {
+			r.logf("dry run: would switch to account %s", short(e.AccountUUID))
+			return nil
+		}
+		if err := writeActive(r.dir, e.OAuth); err != nil {
+			return fmt.Errorf("switch to account %s: %w", short(e.AccountUUID), err)
+		}
+		current = e.AccountUUID
+		r.logf("switched to account %s, checking its usage", short(e.AccountUUID))
+		cu, err := r.measureActive(ctx, p, e.AccountUUID)
+		switch {
+		case err == nil:
+		case errors.Is(err, errMeasure) && !errors.Is(err, errTransient) && ctx.Err() == nil:
+			// The previous account was measured seconds ago, so the CLI and
+			// the network work: this credential is the problem.
+			e.markInvalid(err.Error(), r.now())
+			r.logf("account %s marked invalid and will not be used: %v", short(e.AccountUUID), err)
+			continue
+		default:
+			// Nothing learned about this credential; go back to the one that worked.
+			if werr := writeActive(r.dir, orig.OAuth); werr != nil {
+				return errors.Join(err, fmt.Errorf("switch back to account %s: %w", short(active), werr))
+			}
+			r.logf("switched back to account %s", short(active))
+			return err
+		}
+		r.logf("account %s: 5h %d%%, week %d%%", short(e.AccountUUID), cu.SessionPct, cu.WeekPct)
+		if score(&cu, r.now()) < r.threshold {
+			r.lastWarn = time.Time{}
+			return nil
+		}
+	}
+
+	// Every valid credential is at or above the threshold: use the least-used one.
+	valid := 0
+	for _, e := range p.Credentials {
+		if !e.Invalid {
+			valid++
+		}
+	}
+	be := p.Credentials[lowest(p, p.find(active), r.now())]
+	if be.AccountUUID != current {
+		if err := writeActive(r.dir, be.OAuth); err != nil {
+			return fmt.Errorf("switch to account %s: %w", short(be.AccountUUID), err)
+		}
+		r.logf("switched to least-used account %s", short(be.AccountUUID))
+	} else if r.dryRun && be.AccountUUID != active {
+		r.logf("dry run: would switch to least-used account %s", short(be.AccountUUID))
+	}
+	if r.now().Sub(r.lastWarn) >= warnEvery {
+		r.lastWarn = r.now()
+		r.warn(fmt.Sprintf("all %d usable Claude credentials are at or above %d%% (%d invalid); using account %s at %d%%",
+			valid, r.threshold, len(p.Credentials)-valid, short(be.AccountUUID), score(be.Usage, r.now())))
+	}
+	return nil
+}

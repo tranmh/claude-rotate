@@ -1,0 +1,30 @@
+# systemd user service for claude-rotate.
+#
+# Install with ./install.sh, which builds the binary into ~/.local/bin,
+# copies this file to ~/.config/systemd/user/ and starts the service.
+#
+# Status and logs:
+#   systemctl --user status claude-rotate
+#   journalctl --user -u claude-rotate -f
+
+[Unit]
+Description=Claude Code credential rotator
+After=graphical-session.target
+
+[Service]
+Type=simple
+# %h is your home directory.
+ExecStart=%h/.local/bin/claude-rotate -interval 5m -threshold 90
+# The rotator runs the claude CLI, which lives in ~/.local/bin.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Optional network share. Put one line in ~/.config/claude-rotate.env:
+#   CLAUDE_ROTATE_SHARE=/path/to/share/folder
+# (./install.sh /path/to/share/folder writes it for you.)
+# Create the pool file on the share once, by hand, with the service stopped:
+#   claude-rotate -once -share /path/to/share/folder -share-init
+EnvironmentFile=-%h/.config/claude-rotate.env
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
