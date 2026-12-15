@@ -810,3 +810,27 @@ func TestCycleDoesNotSwitchToIdleAccountFoundSignedOut(t *testing.T) {
 		t.Fatalf("active measurements = %d, warnings = %d; want 1 and 1", f.calls, len(f.warns))
 	}
 }
+
+// The log names accounts by e-mail address and organization, and the names
+// are stored in the pool for the other machines.
+func TestCycleLogsAndStoresAccountNames(t *testing.T) {
+	f := newFixture(t, []string{"A", "B"}, nil)
+	f.real["A"] = pct(10, 20)
+	state := `{"oauthAccount":{"accountUuid":"A","emailAddress":"a@example.com","organizationUuid":"org","organizationName":"Example GmbH"},"knownAccounts":{"B":{"emailAddress":"b@example.com","organizations":{}}}}`
+	if err := os.WriteFile(filepath.Join(f.dir, stateFileName), []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	f.r.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := "usage: A/org (a@example.com, Example GmbH) 5h 10% week 20% (now) active | B/org (b@example.com, Example GmbH) not measured yet"
+	if got := lines[len(lines)-1]; got != want {
+		t.Errorf("usage line:\n got %q\nwant %q", got, want)
+	}
+	p, _ := loadPool(f.dir)
+	if e := p.Credentials[1]; e.EmailAddress != "b@example.com" || e.OrganizationName != "Example GmbH" {
+		t.Errorf("names not stored in the pool: %+v", e)
+	}
+}

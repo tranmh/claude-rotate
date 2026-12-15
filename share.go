@@ -169,6 +169,13 @@ func mergePools(dst, src *Pool) (added []acctKey) {
 				d.Invalid, d.InvalidReason, d.InvalidAt = false, "", nil
 			}
 		}
+		// Names are learned on a machine that was logged in with the account.
+		if d.EmailAddress == "" {
+			d.EmailAddress = s.EmailAddress
+		}
+		if d.OrganizationName == "" {
+			d.OrganizationName = s.OrganizationName
+		}
 		if s.Usage != nil && (d.Usage == nil || s.Usage.MeasuredAt.After(d.Usage.MeasuredAt)) {
 			u := *s.Usage
 			d.Usage = &u
@@ -200,7 +207,7 @@ func (r *rotator) readShare() (*Pool, bool) {
 func (r *rotator) pull(p, remote *Pool) (push bool) {
 	before, _ := marshalPool(remote)
 	for _, uuid := range mergePools(p, remote) {
-		r.logf("share: received account %s", uuid)
+		r.logf("share: received account %s", p.label(uuid))
 	}
 	r.purge(p)
 	mergePools(remote, p)

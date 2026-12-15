@@ -206,3 +206,47 @@ func TestStatePath(t *testing.T) {
 		t.Errorf("CLAUDE_CONFIG_DIR set: %s, want %s", got, want)
 	}
 }
+
+func TestLearnNamesAndLabel(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, stateFileName)
+	// A is logged in; B was before, in two organizations; C is unknown here.
+	state := `{"oauthAccount":{"accountUuid":"A","emailAddress":"a@example.com","organizationUuid":"org","organizationName":"Example GmbH"},
+		"knownAccounts":{"A":{"emailAddress":"old@example.com","organizations":{"org":"Old Name"}},
+		                 "B":{"emailAddress":"b@example.com","organizations":{"org":"Old Name","org2":"Second Ltd"}}}}`
+	if err := os.WriteFile(path, []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b2 := json.RawMessage(`{"accessToken":"at","refreshToken":"rt","accountUuid":"B","organizationUuid":"org2"}`)
+	p := &Pool{Version: 1, Credentials: []*Entry{
+		{AccountUUID: "A", OAuth: oauth("A")},
+		{AccountUUID: "B", OAuth: oauth("B")},
+		{AccountUUID: "B", OrganizationUUID: "org2", OAuth: b2},
+		{AccountUUID: "C", OAuth: oauth("C"), EmailAddress: "c@example.com"},
+		{AccountUUID: "D", OrganizationUUID: "nowhere", OAuth: oauth("D")},
+	}}
+	p.learnNames(path)
+	want := []string{
+		"A/org (a@example.com, Example GmbH)",
+		"B/org (b@example.com, Example GmbH)",
+		"B/org2 (b@example.com, Second Ltd)",
+		"C/org (c@example.com, Example GmbH)", // e-mail from another machine is kept
+		"D/nowhere",
+	}
+	for i, e := range p.Credentials {
+		if got := e.label(); got != want[i] {
+			t.Errorf("label %d = %q, want %q", i, got, want[i])
+		}
+	}
+	if got := p.label(acctKey{"Z", "org"}); got != "Z/org" {
+		t.Errorf("unknown account: %q", got)
+	}
+
+	// A missing or corrupt state file changes nothing.
+	p.learnNames(filepath.Join(dir, "missing"))
+	os.WriteFile(path, []byte("{not json"), 0o600)
+	p.learnNames(path)
+	if got := p.Credentials[0].label(); got != want[0] {
+		t.Errorf("names lost: %q", got)
+	}
+}

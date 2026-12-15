@@ -63,6 +63,11 @@ type Entry struct {
 	OAuth            json.RawMessage `json:"claudeAiOauth"`
 	Usage            *Usage          `json:"usage,omitempty"`
 
+	// Who the account is, for the log: read from Claude Code's state file on
+	// a machine that has been logged in with it, and passed on by the share.
+	EmailAddress     string `json:"emailAddress,omitempty"`
+	OrganizationName string `json:"organizationName,omitempty"`
+
 	// An invalid entry stays in the file but is never activated. It becomes
 	// valid again when the account is captured afresh (after a new /login).
 	Invalid       bool       `json:"invalid,omitempty"`
@@ -118,6 +123,80 @@ func (e *Entry) key() acctKey {
 		}
 	}
 	return k
+}
+
+// label names the entry for the log: its key and, when known, the e-mail
+// address and organization a human knows the account by, such as
+// "81dc3c0d/a19bd524 (jane@example.com, Example GmbH)".
+func (e *Entry) label() string {
+	s := e.key().String()
+	switch {
+	case e.EmailAddress != "" && e.OrganizationName != "":
+		return s + " (" + e.EmailAddress + ", " + e.OrganizationName + ")"
+	case e.EmailAddress != "" || e.OrganizationName != "":
+		return s + " (" + e.EmailAddress + e.OrganizationName + ")"
+	}
+	return s
+}
+
+// label names the account k for the log, as Entry.label does when the pool
+// holds it.
+func (p *Pool) label(k acctKey) string {
+	if i := p.find(k); i >= 0 {
+		return p.Credentials[i].label()
+	}
+	return k.String()
+}
+
+// learnNames fills in the e-mail address and organization name of the pool's
+// accounts from Claude Code's state file, which names the account that is
+// logged in (oauthAccount) and those that were before (knownAccounts). It
+// never fails: names are a convenience.
+func (p *Pool) learnNames(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var state struct {
+		OAuthAccount struct {
+			AccountUUID      string `json:"accountUuid"`
+			EmailAddress     string `json:"emailAddress"`
+			OrganizationUUID string `json:"organizationUuid"`
+			OrganizationName string `json:"organizationName"`
+		} `json:"oauthAccount"`
+		KnownAccounts map[string]struct {
+			EmailAddress  string            `json:"emailAddress"`
+			Organizations map[string]string `json:"organizations"`
+		} `json:"knownAccounts"`
+	}
+	if json.Unmarshal(data, &state) != nil {
+		return
+	}
+	emails, orgs := map[string]string{}, map[string]string{}
+	for uuid, a := range state.KnownAccounts {
+		emails[uuid] = a.EmailAddress
+		for org, name := range a.Organizations {
+			orgs[org] = name
+		}
+	}
+	// The logged-in account is the most current source.
+	if a := state.OAuthAccount; a.AccountUUID != "" {
+		if a.EmailAddress != "" {
+			emails[a.AccountUUID] = a.EmailAddress
+		}
+		if a.OrganizationUUID != "" && a.OrganizationName != "" {
+			orgs[a.OrganizationUUID] = a.OrganizationName
+		}
+	}
+	for _, e := range p.Credentials {
+		k := e.key()
+		if v := emails[k.Account]; v != "" {
+			e.EmailAddress = v
+		}
+		if v := orgs[k.Org]; v != "" {
+			e.OrganizationName = v
+		}
+	}
 }
 
 // errNoActive means this machine has nothing to work with: the active
@@ -370,18 +449,18 @@ func (p *Pool) checkEntries(now time.Time) []*Entry {
 }
 
 // purgeInvalid deletes entries that have been invalid for longer than maxAge
-// and returns their keys. maxAge 0 disables purging. Every machine
+// and returns them. maxAge 0 disables purging. Every machine
 // applies the same rule after every merge, so a purged entry that a lagging
 // machine brings back is deleted again instead of spreading.
-func (p *Pool) purgeInvalid(now time.Time, maxAge time.Duration) []acctKey {
+func (p *Pool) purgeInvalid(now time.Time, maxAge time.Duration) []*Entry {
 	if maxAge <= 0 {
 		return nil
 	}
-	var removed []acctKey
+	var removed []*Entry
 	kept := p.Credentials[:0]
 	for _, e := range p.Credentials {
 		if e.Invalid && e.InvalidAt != nil && now.Sub(*e.InvalidAt) > maxAge {
-			removed = append(removed, e.key())
+			removed = append(removed, e)
 			continue
 		}
 		kept = append(kept, e)

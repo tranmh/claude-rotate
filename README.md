@@ -64,6 +64,14 @@ Every check ends with one log line listing the last-known usage of all accounts,
 usage: 81dc3c0d/a19bd524 5h 10% week 19% (now) active | 81dc3c0d/54c391ef 5h 4% week 11% (3m ago) | 8fd66472/54c391ef 5h 0% week 0% (40m ago)
 ```
 
+Accounts are named by the first eight characters of their account and organization id and, once known, by e-mail address and organization name:
+
+```
+account 81dc3c0d/54c391ef (jane@example.com, Example GmbH) (not active) marked invalid and will not be used: ...
+```
+
+The names come from Claude Code's own state file (`~/.claude.json`), which knows them for every account that has been logged in on that PC. They are stored in the pool, so with a share every PC shows them. An account whose name no PC knows yet is shown by its ids alone. The pool file, the share file and the log file therefore contain these e-mail addresses.
+
 The time in brackets is the age of the figure; with a share, the figures of accounts that are active on other PCs come from those PCs. `grep 'usage:' ~/.claude/credentials-rotation.log` shows only these lines.
 
 ### Valid and invalid credentials

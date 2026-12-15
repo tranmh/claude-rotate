@@ -269,7 +269,7 @@ func TestPurgeInvalidOlderThan60Days(t *testing.T) {
 		{AccountUUID: "invalid-undated", OAuth: oauth("x"), Invalid: true},
 	}}
 	removed := p.purgeInvalid(t0, 60*day)
-	if len(removed) != 1 || removed[0] != k("invalid-61d") || len(p.Credentials) != 3 {
+	if len(removed) != 1 || removed[0].key() != k("invalid-61d") || len(p.Credentials) != 3 {
 		t.Fatalf("removed = %v, kept = %d", removed, len(p.Credentials))
 	}
 	if got := p.purgeInvalid(t0, 0); got != nil {
@@ -517,5 +517,20 @@ func TestSameAccountInTwoOrganizationsStaysSeparate(t *testing.T) {
 	}
 	if _, meta, _ := readActive(f.dir); meta.OrganizationUUID != "org1" || meta.AccessToken != "at-A-1" {
 		t.Fatalf("active credential changed to %s / %s", meta.OrganizationUUID, meta.AccessToken)
+	}
+}
+
+// Names learned on one machine reach the others, and a machine that has
+// none does not wipe them.
+func TestMergePoolsPassesNamesOn(t *testing.T) {
+	named := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauth("A"), EmailAddress: "a@example.com", OrganizationName: "Example GmbH"}}}
+	plain := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauthV("A", 2)}}}
+	mergePools(plain, named)
+	if e := plain.Credentials[0]; e.EmailAddress != "a@example.com" || e.OrganizationName != "Example GmbH" {
+		t.Fatalf("names not received: %+v", e)
+	}
+	mergePools(named, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauthV("A", 3)}}})
+	if e := named.Credentials[0]; e.EmailAddress != "a@example.com" || e.OrganizationName != "Example GmbH" {
+		t.Fatalf("names lost to a newer copy without them: %+v", e)
 	}
 }
