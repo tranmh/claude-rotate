@@ -246,18 +246,22 @@ Windows: the background copy is `claude-rotatew.exe` (no console window), starte
 ## Known limits
 
 - A Claude Code session that is already open may keep using the previous account after a switch. Only sessions started afterwards are guaranteed to use the new one.
-- The account name and email shown in Claude Code come from `~/.claude.json`, which claude-rotate does not touch, so the display can lag behind the active account.
-- If the *active* account's usage check fails, a rejected sign-in cannot be told from a network outage, so claude-rotate logs the error and retries instead of switching.
+- If the *active* account's sign-in is refused (the CLI prints its cost summary instead of the usage lines), claude-rotate measures the other accounts on the side. The first one that answers proves that the CLI works; the active account is then marked invalid and that one is switched in. If none answers, nothing is marked: the error is logged at every check until somebody runs `/login`.
+- Any other failure of the active account's usage check, such as a timeout or a 429, is logged and retried without switching.
 - If the same account is active on two PCs at once and one refreshes its token, the other may hold an outdated token until its next sync.
-- A PC that was logged in from the pool keeps that account even if its first usage check fails: with no account that worked a moment earlier, a rejected sign-in cannot be told from an outage. Run `/login` there if the error persists.
 - Several PCs that log themselves in from the pool at the same moment pick the same least-used account. They spread out only once its usage reaches the threshold.
 - A PC is logged in from the pool according to last-known usage figures, which can be out of date for accounts that are active elsewhere.
+- An idle account is measured once an hour. After its 5-hour window resets, a PC can believe for up to an hour that it is still full, and stay on a full account that long although another one is free.
+- A `/login` is captured at the next check. Two `/login`s on one PC within five minutes lose the first one. The same holds for a sign-in that Claude Code renewed in those five minutes before a `/login` as another account; if Anthropic accepts a refresh token only once, that account then needs a new `/login`.
+- Files left by a rotator that was killed (temp files, a measuring directory) are removed at the next check; on the share only once they are an hour old.
 - The usage figures are parsed from the text of `claude -p "/usage"`. If that text changes, checks fail with a logged error and no switching happens.
 
 ## Development
 
 ```bash
-go vet ./... && go test -race ./...
+go vet ./... && go test ./...             # unit tests and the simulation, about three minutes
+go test -skip TestSim ./...               # unit tests only, seconds
+go test -race -short -timeout 25m ./...   # with the race detector
 GOOS=windows go build -o /dev/null .    # check that the Windows build still compiles
 pwsh -NoProfile -File install_test.ps1  # test the Windows installer's logic (PowerShell 7 on any system)
 
@@ -265,12 +269,16 @@ pwsh -NoProfile -File install_test.ps1  # test the Windows installer's logic (Po
 CLAUDE_ROTATE_TEST_SHARE_DIR=/mnt/claude-rotate go test -count=1 -run TestShareConcurrentMachinesLoseNothing ./...
 ```
 
+The simulation runs whole installations (up to 10 PCs and 20 licenses) against a simulated `claude` and a simulated Anthropic service on a virtual clock. [e2e/README.md](e2e/README.md) describes the strategy, the scenarios and what they do not cover.
+
 | File | Contents |
 |---|---|
 | `main.go` | flags, logging, the loop |
 | `rotate.go` | one check: capture, measure, rotate |
 | `creds.go` | credential and pool files, validity, purging |
 | `usage.go` | running and parsing `claude -p "/usage"` |
+| `e2e/sim` | the simulated `claude` CLI and Anthropic service of the simulation tests |
+| `sim*_test.go` | the simulation: harness, oracle, scenarios |
 | `share.go` | merging and syncing with the network share |
 | `sharelock.go` | the cross-PC lock |
 | `os_unix.go`, `os_windows.go` | single-instance lock and desktop notification per system |

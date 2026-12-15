@@ -534,3 +534,28 @@ func TestMergePoolsPassesNamesOn(t *testing.T) {
 		t.Fatalf("names lost to a newer copy without them: %+v", e)
 	}
 }
+
+// A later /login replaces an earlier sign-in of the same account, however
+// often the earlier one was renewed since. Found by the simulation: a PC
+// that still held the old sign-in renewed it, its later access token expiry
+// won, and the fresh /login was dropped everywhere.
+func TestMergePoolsNewLoginBeatsRenewedOldSignIn(t *testing.T) {
+	signIn := func(end, expires int64) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"accessToken":"at-%d-%d","refreshToken":"rt-%d-%d","expiresAt":%d,"refreshTokenExpiresAt":%d,"accountUuid":"A","organizationUuid":"org"}`,
+			end, expires, end, expires, expires, end))
+	}
+	oldRenewed, newLogin := signIn(1000, 500), signIn(2000, 400)
+	for _, order := range [][2]json.RawMessage{{oldRenewed, newLogin}, {newLogin, oldRenewed}} {
+		dst := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: order[0]}}}
+		mergePools(dst, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: order[1]}}})
+		if !bytes.Equal(dst.Credentials[0].OAuth, newLogin) {
+			t.Errorf("kept %s, want the new login", dst.Credentials[0].OAuth)
+		}
+	}
+	// Within one sign-in the later renewal wins.
+	dst := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: signIn(1000, 500)}}}
+	mergePools(dst, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: signIn(1000, 600)}}})
+	if !bytes.Equal(dst.Credentials[0].OAuth, signIn(1000, 600)) {
+		t.Errorf("kept %s, want the later renewal", dst.Credentials[0].OAuth)
+	}
+}

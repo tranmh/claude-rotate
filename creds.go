@@ -352,6 +352,23 @@ func atomicWriteIf(path string, data []byte, check func() error) error {
 	return os.Rename(tmpName, path)
 }
 
+// tmpPattern names the temp files of atomicWrite.
+const tmpPattern = ".tmp-rotation-*"
+
+// sweep removes what a rotator that was killed in the middle of a check
+// left in its config directory: half-written files, and the throwaway
+// directory of a measurement, which holds a credential. Only one rotator
+// runs per directory and it calls this between checks, so nothing found
+// here is still in use.
+func sweep(dir string) {
+	for _, pattern := range []string{tmpPattern, idleDirPattern} {
+		old, _ := filepath.Glob(filepath.Join(dir, pattern))
+		for _, path := range old {
+			os.RemoveAll(path)
+		}
+	}
+}
+
 func loadPool(dir string) (*Pool, error) {
 	p := &Pool{Version: 1}
 	data, err := os.ReadFile(filepath.Join(dir, poolFileName))

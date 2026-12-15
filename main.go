@@ -88,11 +88,11 @@ func main() {
 		dir:       *dir,
 		threshold: *threshold,
 		dryRun:    *dryRun,
-		measure:   cliMeasure(cliDir),
+		measure:   cliMeasure(realCLI, cliDir),
 		now:       time.Now,
 		logf:      logger.Printf,
 
-		idleMeasure: cliMeasureIdle(*dir),
+		idleMeasure: cliMeasureIdle(realCLI, *dir),
 		idleEvery:   *idleEvery,
 
 		purgeAfter: *purgeAfter,

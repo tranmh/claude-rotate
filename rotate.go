@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -101,7 +102,7 @@ func (r *rotator) capture(p *Pool) (acctKey, error) {
 	if i := p.find(meta.key()); i >= 0 && meta.AccountUUID != "" {
 		e := p.Credentials[i]
 		var pm oauthMeta
-		if !e.Invalid && json.Unmarshal(e.OAuth, &pm) == nil && pm.validate(r.now()) == nil && pm.ExpiresAt > meta.ExpiresAt {
+		if !e.Invalid && json.Unmarshal(e.OAuth, &pm) == nil && pm.validate(r.now()) == nil && pm.newer(meta) {
 			if r.dryRun {
 				r.logf("dry run: would update the active credential of account %s with the newer copy in the pool", e.label())
 			} else {
@@ -260,16 +261,9 @@ func (r *rotator) measureIdle(ctx context.Context, p *Pool, active acctKey) {
 		u, after, err := r.idleMeasure(ctx, e.OAuth)
 		// Keep a renewed credential even when the measurement failed: the
 		// copy in the pool may no longer be accepted.
-		var am oauthMeta
-		renewed := false
-		if after != nil && json.Unmarshal(after, &am) == nil && am.key() == key && am.validate(r.now()) == nil {
-			var old oauthMeta
-			json.Unmarshal(e.OAuth, &old)
-			if am.AccessToken != old.AccessToken || am.RefreshToken != old.RefreshToken {
-				p.upsert(after, am, r.now())
-				renewed = true
-				r.logf("account %s (not active): its sign-in was renewed during the check; stored the new copy", e.label())
-			}
+		renewed := r.storeRenewed(p, e, after)
+		if renewed {
+			r.logf("account %s (not active): its sign-in was renewed during the check; stored the new copy", e.label())
 		}
 		if err != nil {
 			// The active account was measured a moment ago, so the CLI and
@@ -291,8 +285,63 @@ func (r *rotator) measureIdle(ctx context.Context, p *Pool, active acctKey) {
 	}
 }
 
+// replaceSignedOut deals with an active credential the CLI cannot sign in
+// with, for example after a /logout elsewhere ended the sign-in. That alone
+// proves nothing: a CLI that changed what it prints would look the same. So
+// the other accounts are measured on the side, and the first one that
+// answers is the witness that the CLI works. Only then is the active
+// credential marked invalid and the witness made the active account.
+func (r *rotator) replaceSignedOut(ctx context.Context, p *Pool, active acctKey, cause error) (acctKey, Usage, error) {
+	if r.idleMeasure == nil || r.dryRun {
+		return active, Usage{}, cause
+	}
+	dead := p.Credentials[p.find(active)]
+	var order []*Entry
+	for _, e := range p.Credentials {
+		if e != dead && !e.Invalid {
+			order = append(order, e)
+		}
+	}
+	sort.SliceStable(order, func(i, j int) bool { return score(order[i].Usage, r.now()) < score(order[j].Usage, r.now()) })
+	for _, e := range order {
+		if ctx.Err() != nil {
+			break
+		}
+		u, after, err := r.idleMeasure(ctx, e.OAuth)
+		r.storeRenewed(p, e, after)
+		if err != nil {
+			continue
+		}
+		e.Usage = &u
+		dead.markInvalid(cause.Error(), r.now())
+		r.logf("account %s marked invalid and will not be used: %v", dead.label(), cause)
+		if err := switchActive(r.dir, e.OAuth); err != nil {
+			return active, u, fmt.Errorf("switch to account %s: %w", e.label(), err)
+		}
+		r.logf("switched to account %s", e.label())
+		return e.key(), u, nil
+	}
+	return active, Usage{}, cause
+}
+
+// storeRenewed keeps the credential the CLI left behind after measuring e on
+// the side, if it renewed the sign-in, and reports whether it did.
+func (r *rotator) storeRenewed(p *Pool, e *Entry, after json.RawMessage) bool {
+	var am, old oauthMeta
+	if after == nil || json.Unmarshal(after, &am) != nil || am.key() != e.key() || am.validate(r.now()) != nil {
+		return false
+	}
+	json.Unmarshal(e.OAuth, &old)
+	if am.AccessToken == old.AccessToken && am.RefreshToken == old.RefreshToken {
+		return false
+	}
+	p.upsert(after, am, r.now())
+	return true
+}
+
 // cycle runs one capture / measure / rotate pass.
 func (r *rotator) cycle(ctx context.Context) (err error) {
+	sweep(r.dir)
 	p, err := loadPool(r.dir)
 	if err != nil {
 		return err
@@ -320,6 +369,9 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 		return err
 	}
 	u, err := r.measureActive(ctx, p, active)
+	if errors.Is(err, errSignedOut) {
+		active, u, err = r.replaceSignedOut(ctx, p, active, err)
+	}
 	if err != nil {
 		return err
 	}

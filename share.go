@@ -21,11 +21,12 @@ type share struct {
 	busy    atomic.Bool // an earlier operation is still blocked
 
 	lockWait   time.Duration // how long to wait for another machine's lock
+	lockRetry  time.Duration // pause between attempts to take the lock
 	staleAfter time.Duration // a lock older than this belongs to a crashed machine
 }
 
 func newShare(path string, init bool, timeout time.Duration) *share {
-	return &share{path: path, init: init, timeout: timeout, lockWait: 10 * time.Second, staleAfter: 2 * time.Minute}
+	return &share{path: path, init: init, timeout: timeout, lockWait: 10 * time.Second, lockRetry: 100 * time.Millisecond, staleAfter: 2 * time.Minute}
 }
 
 var errShareMissing = errors.New("share file does not exist")
@@ -105,15 +106,33 @@ func (s *share) write(p *Pool, token string) error {
 	})
 }
 
-// oauthVersion orders two copies of one account's credential: the access
-// token expiry grows with every refresh and every new login, and does not
-// depend on the clocks of the machines involved.
-func oauthVersion(raw json.RawMessage) float64 {
-	var m oauthMeta
-	if json.Unmarshal(raw, &m) != nil {
-		return 0
+// newer reports whether credential a should replace credential b of the
+// same account. A later /login beats an earlier one, however often the
+// earlier sign-in was renewed since: the end date of a sign-in is fixed when
+// it is made, so the later end date marks the later /login. Within one
+// sign-in, the access token expiry grows with every renewal. Neither figure
+// depends on the clocks of the machines involved.
+func (a oauthMeta) newer(b oauthMeta) bool {
+	if a.RefreshTokenExpiresAt != b.RefreshTokenExpiresAt {
+		return a.RefreshTokenExpiresAt > b.RefreshTokenExpiresAt
 	}
-	return m.ExpiresAt
+	return a.ExpiresAt > b.ExpiresAt
+}
+
+// compareCopies returns 1 if raw copy a should replace b, -1 for the
+// reverse and 0 if neither is newer. A copy that cannot be read loses.
+func compareCopies(a, b json.RawMessage) int {
+	var am, bm oauthMeta
+	aerr, berr := json.Unmarshal(a, &am), json.Unmarshal(b, &bm)
+	switch {
+	case aerr != nil && berr != nil:
+		return 0
+	case berr != nil || (aerr == nil && am.newer(bm)):
+		return 1
+	case aerr != nil || bm.newer(am):
+		return -1
+	}
+	return 0
 }
 
 func cloneEntry(e *Entry) *Entry {
@@ -147,14 +166,14 @@ func mergePools(dst, src *Pool) (added []acctKey) {
 			continue
 		}
 		d := dst.Credentials[i]
-		dv, sv := oauthVersion(d.OAuth), oauthVersion(s.OAuth)
+		cmp := compareCopies(s.OAuth, d.OAuth)
 		switch {
-		case sv > dv:
+		case cmp > 0:
 			// A newer copy brings its own validity with it.
 			c := cloneEntry(s)
 			d.OAuth, d.OrganizationUUID, d.SubscriptionType, d.CapturedAt = c.OAuth, c.OrganizationUUID, c.SubscriptionType, c.CapturedAt
 			d.Invalid, d.InvalidReason, d.InvalidAt = c.Invalid, c.InvalidReason, c.InvalidAt
-		case sv == dv && s.Invalid != d.Invalid:
+		case cmp == 0 && s.Invalid != d.Invalid:
 			// Same copy, different verdicts: the later observation wins. A
 			// successful usage measurement counts as proof of validity.
 			inv, ok := s, d
@@ -182,6 +201,26 @@ func mergePools(dst, src *Pool) (added []acctKey) {
 		}
 	}
 	return added
+}
+
+// sweep removes temp files that a machine which crashed while writing left
+// on the share. Other machines write there too, so only files older than an
+// hour by the file server's clock go.
+func (s *share) sweep() {
+	s.do(func() error {
+		dir := filepath.Dir(s.file())
+		old, _ := filepath.Glob(filepath.Join(dir, tmpPattern))
+		if len(old) == 0 {
+			return nil
+		}
+		now := serverNow(dir)
+		for _, path := range old {
+			if info, err := os.Stat(path); err == nil && now.Sub(info.ModTime()) > time.Hour {
+				os.Remove(path)
+			}
+		}
+		return nil
+	})
 }
 
 // readShare loads the pool from the share, or reports false when the share
@@ -231,6 +270,7 @@ func (r *rotator) syncShare(p *Pool) {
 	if !ok {
 		return
 	}
+	r.share.sweep()
 	if !r.pull(p, remote) || r.dryRun {
 		r.shareStatus("share in sync: %s", r.share.path)
 		return

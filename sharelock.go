@@ -44,7 +44,7 @@ func (s *share) lock() (string, error) {
 		if !errors.Is(err, errLocked) || time.Now().After(deadline) {
 			return "", err
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(s.lockRetry)
 	}
 }
 
