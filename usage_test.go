@@ -84,3 +84,15 @@ func TestParseUsageWithoutFiguresIsTransient(t *testing.T) {
 		t.Fatalf("err = %v, want a failure that is not transient", err)
 	}
 }
+
+// Output of `claude -p "/usage"` when the server refused to renew the
+// sign-in, captured from Claude Code 2.1.347.
+func TestParseUsageSignedOut(t *testing.T) {
+	_, err := parseUsage("Estimated cost:        $0.0000\nTotal duration (API):  0s\nUsage:                 0 input, 0 output, 0 cache read, 0 cache write\n")
+	if !errors.Is(err, errSignedOut) || errors.Is(err, errTransient) {
+		t.Fatalf("err = %v, want signed out and not transient", err)
+	}
+	if _, err := parseUsage(""); err == nil || errors.Is(err, errSignedOut) {
+		t.Fatalf("empty output: err = %v, want an error that is not a verdict", err)
+	}
+}

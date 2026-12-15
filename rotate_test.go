@@ -756,3 +756,57 @@ func tokenOf(t *testing.T, e *Entry) string {
 	}
 	return m.AccessToken
 }
+
+// An idle account the CLI cannot sign in with is marked invalid; one whose
+// sign-in was renewed in the same run, or whose check failed otherwise, is not.
+func TestIdleSignedOutMarksInvalid(t *testing.T) {
+	signedOut := fmt.Errorf("%w: no figures", errSignedOut)
+	for _, tc := range []struct {
+		name    string
+		after   json.RawMessage
+		err     error
+		invalid bool
+	}{
+		{"signed out", oauth("B"), signedOut, true},
+		{"signed out, no credential read back", nil, signedOut, true},
+		{"signed out but renewed", oauthV("B", 2), signedOut, false},
+		{"other failure", oauth("B"), errors.New("exit status 1"), false},
+		{"transient", oauth("B"), fmt.Errorf("429: %w", errTransient), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, []string{"A", "B"}, nil)
+			f.real["A"] = pct(10, 0)
+			f.r.idleEvery = time.Hour
+			f.r.idleMeasure = func(context.Context, json.RawMessage) (Usage, json.RawMessage, error) {
+				return Usage{}, tc.after, tc.err
+			}
+			if err := f.r.cycle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			p, _ := loadPool(f.dir)
+			if p.Credentials[1].Invalid != tc.invalid {
+				t.Fatalf("invalid = %v, want %v", p.Credentials[1].Invalid, tc.invalid)
+			}
+		})
+	}
+}
+
+// A full account does not rotate to an idle one that was just found signed out.
+func TestCycleDoesNotSwitchToIdleAccountFoundSignedOut(t *testing.T) {
+	f := newFixture(t, []string{"A", "B"}, nil)
+	f.real["A"] = pct(95, 0)
+	f.real["B"] = pct(1, 0)
+	f.r.idleEvery = time.Hour
+	f.r.idleMeasure = func(_ context.Context, raw json.RawMessage) (Usage, json.RawMessage, error) {
+		return Usage{}, raw, fmt.Errorf("%w: no figures", errSignedOut)
+	}
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := activeUUID(t, f.dir); got != "A" {
+		t.Fatalf("active = %s, want A", got)
+	}
+	if f.calls != 1 || len(f.warns) != 1 {
+		t.Fatalf("active measurements = %d, warnings = %d; want 1 and 1", f.calls, len(f.warns))
+	}
+}

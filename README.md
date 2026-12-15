@@ -36,7 +36,7 @@ The Windows installer and the Windows-specific code have not been run on a Windo
 
 ## Adding accounts
 
-Run `/login` in Claude Code as each account while claude-rotate is running. Each one is captured into the pool within one check (5 minutes). Nothing else is needed.
+Run `/login` (without a `/logout` before it, see [below](#a-pc-that-is-not-logged-in)) in Claude Code as each account while claude-rotate is running. Each one is captured into the pool within one check (5 minutes). Nothing else is needed.
 
 ## How it works
 
@@ -53,7 +53,7 @@ An account that nobody has measured for an hour is measured on the side, without
 
 - Accounts active on another PC arrive through the share every few minutes and are therefore never measured here. Only accounts that are active nowhere are.
 - If the account's access token had expired, the CLI renews it during the check; the renewed copy replaces the old one in the pool and on the share.
-- A check that fails is logged, changes nothing about the account, and is tried again after an hour.
+- If the CLI cannot sign in with the credential (the server refuses to renew it, for example after a `/logout`), the account is marked invalid, as described under [Valid and invalid credentials](#valid-and-invalid-credentials). Any other failure, such as a timeout or a 429, is logged, changes nothing about the account, and is tried again after an hour.
 - `-idle-interval` sets the hour (for example `-idle-interval 30m`); `-idle-interval 0` turns this off. The usage service refuses clients that ask too often (HTTP 429), so do not set it low.
 
 A stored 5-hour figure older than 5 hours, or a weekly figure older than 7 days, counts as reset.
@@ -71,7 +71,7 @@ The time in brackets is the age of the figure; with a share, the figures of acco
 A credential is used only if it passes two checks:
 
 - **Structure:** it has an access token, a refresh token and an account id, and its refresh token has not expired.
-- **Live:** when it is switched in, the usage check must succeed. If it fails while the previous account worked seconds earlier, the credential is treated as rejected. A check that says nothing about the credential does not count: a timeout, or `/usage` printing its first line but no figures, which is what happens when the usage service answers 429 (too many requests). In that case the previous account is switched back in and the next check tries again.
+- **Live:** when it is switched in, or measured on the side while idle, the CLI must be able to sign in with it. When it is switched in, the usage check must succeed. If it fails while the previous account worked seconds earlier, the credential is treated as rejected. A check that says nothing about the credential does not count: a timeout, or `/usage` printing its first line but no figures, which is what happens when the usage service answers 429 (too many requests). In that case the previous account is switched back in and the next check tries again.
 
 A credential that fails stays in the pool marked `"invalid": true` with a reason and a date, and is never activated. It becomes valid again when you `/login` as that account. One that has been invalid for more than 60 days is deleted, locally and on the share.
 
@@ -94,7 +94,9 @@ It does not happen when:
 - the pool has no valid account (nothing local and the share is empty or unreachable): the error is logged and the next check tries again;
 - `.credentials.json` exists but is not valid JSON: its content is unknown, so it is left alone and the error is logged. Delete the file to let claude-rotate log in.
 
-A `/logout` is undone at the next check. Stop the service if you want the PC to stay logged out.
+A `/logout` is undone at the next check: the PC is logged in again with another account from the pool. Stop the service if you want the PC to stay logged out.
+
+**Do not use `/logout` to change accounts.** `/logout` ends the sign-in on Anthropic's side, so the copy of that account in the pool, and on every other PC, stops working and the account needs a new `/login`. To add or change an account, run `/login` straight away, without logging out first.
 
 ## Sharing the pool between PCs
 

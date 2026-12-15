@@ -227,8 +227,8 @@ func (r *rotator) measureActive(ctx context.Context, p *Pool, uuid acctKey) (Usa
 // measureIdle measures the valid accounts other than the active one whose
 // last figure is older than idleEvery. An account that is active on another
 // machine gets a fresh figure through the share every few minutes, so this
-// reaches only accounts that no machine is measuring. A failure is logged and
-// changes nothing: the check is a courtesy, not a verdict on the credential.
+// reaches only accounts that no machine is measuring. A credential the CLI
+// cannot sign in with is marked invalid; any other failure is only logged.
 func (r *rotator) measureIdle(ctx context.Context, p *Pool, active acctKey) {
 	if r.idleMeasure == nil || r.idleEvery <= 0 {
 		return
@@ -259,15 +259,28 @@ func (r *rotator) measureIdle(ctx context.Context, p *Pool, active acctKey) {
 		// Keep a renewed credential even when the measurement failed: the
 		// copy in the pool may no longer be accepted.
 		var am oauthMeta
+		renewed := false
 		if after != nil && json.Unmarshal(after, &am) == nil && am.key() == key && am.validate(r.now()) == nil {
 			var old oauthMeta
 			json.Unmarshal(e.OAuth, &old)
 			if am.AccessToken != old.AccessToken || am.RefreshToken != old.RefreshToken {
 				p.upsert(after, am, r.now())
+				renewed = true
 				r.logf("account %s (not active): its sign-in was renewed during the check; stored the new copy", key)
 			}
 		}
 		if err != nil {
+			// The active account was measured a moment ago, so the CLI and
+			// the network work. If the CLI could not sign in with this
+			// credential and did not renew it either, the server has
+			// refused it. Should another machine have renewed it at the
+			// same moment, its newer copy arrives through the share and
+			// brings its own validity with it.
+			if errors.Is(err, errSignedOut) && !renewed && ctx.Err() == nil {
+				e.markInvalid(err.Error(), r.now())
+				r.logf("account %s (not active) marked invalid and will not be used: %v", key, err)
+				continue
+			}
 			r.logf("account %s (not active): usage not measured: %v", key, err)
 			continue
 		}

@@ -55,6 +55,10 @@ func parseUsage(out string) (Usage, error) {
 		// The CLI is signed in but could not load the figures, typically
 		// because the usage endpoint answered 429 (too many requests).
 		return u, fmt.Errorf("%w: /usage printed no figures, the usage data could not be loaded", errTransient)
+	case !haveSession && !haveWeek && strings.TrimSpace(out) != "":
+		// Without a usable sign-in the CLI prints something else, such as
+		// the cost summary it shows to accounts without a subscription.
+		return u, fmt.Errorf("%w: no 'Current session' or 'Current week' line in /usage output", errSignedOut)
 	case !haveSession && !haveWeek:
 		return u, errors.New("no 'Current session' or 'Current week' line in /usage output")
 	case !haveSession:
@@ -64,6 +68,11 @@ func parseUsage(out string) (Usage, error) {
 	}
 	return u, nil
 }
+
+// errSignedOut marks a measurement in which the CLI ran but did not act as a
+// signed-in subscription account: it could not use the credential. Seen with
+// Claude Code 2.1.347 when the server refuses to renew the sign-in.
+var errSignedOut = errors.New("the CLI is not signed in with this credential")
 
 // errTransient marks a measurement that failed for a reason that says nothing
 // about the credential (timeout, shutdown, CLI could not be started).
