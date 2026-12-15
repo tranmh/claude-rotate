@@ -224,6 +224,56 @@ func TestSimShareOutage(t *testing.T) {
 	w.settle()
 }
 
+// 7b. The share is emptied once a week, folder and all, as a file server
+// that cleans up does: the PCs create the pool file again by themselves,
+// nobody loses a sign-in, and rotation goes on.
+func TestSimShareWipedEveryWeek(t *testing.T) {
+	t.Parallel()
+	o := simDefaults(3, 4)
+	o.track = true
+	w := newSimWorld(t, o)
+	w.setup()
+	w.onMinute = func(m int) { // Claude is in use, so it keeps its sign-in renewed
+		if m%20 == 0 {
+			for _, p := range w.pcs {
+				p.workOrRestart(1, 0)
+			}
+		}
+	}
+	for week := 0; week < 3; week++ {
+		before := len(w.sharePool().Credentials)
+		if err := os.RemoveAll(w.share); err != nil {
+			t.Fatal(err)
+		}
+		if week == 1 { // the folder itself survives this time
+			os.Mkdir(w.share, 0o700)
+		}
+		w.within("the share file is back with every sign-in", 2*time.Minute, func() string {
+			if pl := w.sharePool(); pl == nil {
+				return "no share file"
+			} else if len(pl.Credentials) != before {
+				return fmt.Sprintf("%d of %d sign-ins on the share", len(pl.Credentials), before)
+			}
+			return ""
+		})
+		if n := strings.Count(w.logs(), "creating it again"); n < week+1 {
+			w.find("week %d: the share file came back, but no PC logged that it created it again", week)
+		}
+		full := w.pcs[0].active()
+		w.fill(full, 95)
+		w.within("the full PC rotates after the wipe", 15*time.Minute, func() string {
+			if a := w.pcs[0].active(); a == full {
+				return "pc00 is still on " + a
+			}
+			return ""
+		})
+		w.pcs[0].restartClaude()
+		w.run(7 * 24 * time.Hour)
+	}
+	w.onMinute = nil
+	w.settle()
+}
+
 // 8. The usage service answers 429 for hours: nobody is marked invalid,
 // and everything recovers.
 func TestSimRateLimitedForHours(t *testing.T) {

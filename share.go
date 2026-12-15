@@ -24,6 +24,116 @@ type share struct {
 	lockWait   time.Duration // how long to wait for another machine's lock
 	lockRetry  time.Duration // pause between attempts to take the lock
 	staleAfter time.Duration // a lock older than this belongs to a crashed machine
+
+	// What this PC remembers of the share, so that it can create the pool
+	// file again after the share was emptied; see restorable.
+	seenFile string     // where the memory is kept, in the config directory; "" = nowhere
+	seen     *shareSeen // nil until the pool file has been read from the share once
+	local    []string   // directories of this PC's own disks
+}
+
+// shareSeenFileName holds, in the config directory, what the share looked
+// like when its pool file was last read.
+const shareSeenFileName = ".credentials.rotation.share.json"
+
+// shareSeen is the content of shareSeenFileName.
+type shareSeen struct {
+	Path string `json:"path"` // the share as it was configured
+	Dir  bool   `json:"dir"`  // the path is a directory that holds the pool file
+	FS   fsID   `json:"fs"`   // the file system of the directory with the pool file
+}
+
+// fsID identifies a file system.
+type fsID struct {
+	Type int64  `json:"type"` // the kind: CIFS, NFS, ext4, ...
+	Dev  uint64 `json:"dev"`  // the device number; a network mount may get a new one each time
+}
+
+// fsOf is statFS, replaceable in tests.
+var fsOf = statFS
+
+// track makes the share remember, in config directory dir, that its pool
+// file was read, and with that allows the file to be created again when it
+// is gone.
+func (s *share) track(dir string) {
+	s.seenFile = filepath.Join(dir, shareSeenFileName)
+	s.local = []string{dir, string(filepath.Separator)}
+	var seen shareSeen
+	if data, err := os.ReadFile(s.seenFile); err == nil && json.Unmarshal(data, &seen) == nil && seen.Path == s.path {
+		s.seen = &seen
+	}
+}
+
+// note records what the share looks like now that its pool file was read.
+func (s *share) note() {
+	if s.seenFile == "" {
+		return
+	}
+	info, err := os.Stat(s.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	now := shareSeen{Path: s.path, Dir: err == nil && info.IsDir()}
+	fs, ok := fsOf(filepath.Dir(s.file()))
+	if !ok {
+		return
+	}
+	if now.FS = fs; s.seen != nil && *s.seen == now {
+		return
+	}
+	s.seen = &now
+	if data, err := json.Marshal(now); err == nil {
+		atomicWrite(s.seenFile, append(data, '\n'))
+	}
+}
+
+// sameFS reports whether dir is on the file system the share was on. The
+// kind must be the same. If the device number changed, which a network
+// mount does when it is mounted again, dir must not be on one of this PC's
+// own disks: then it is the empty folder that an unmounted share leaves.
+func (s *share) sameFS(dir string) bool {
+	now, ok := fsOf(dir)
+	if !ok || now.Type != s.seen.FS.Type {
+		return false
+	}
+	if now.Dev == s.seen.FS.Dev {
+		return true
+	}
+	for _, l := range s.local {
+		if fs, ok := fsOf(l); ok && fs.Dev == now.Dev {
+			return false
+		}
+	}
+	return true
+}
+
+// restorable reports whether the pool file may be created again: this PC
+// has read it from this share before, and the folder it was in is still on
+// the share, or is gone from a folder that is. So a share that is emptied
+// from time to time heals itself, while a share that is not mounted, or one
+// that never had a pool file, gets nothing written. With mkdir a folder
+// that is gone is made again.
+func (s *share) restorable(mkdir bool) bool {
+	ok := false
+	err := s.do(func() error {
+		if s.seen == nil {
+			return nil
+		}
+		dir := filepath.Dir(s.file())
+		info, err := os.Stat(dir)
+		switch {
+		case err == nil:
+			ok = info.IsDir() && s.sameFS(dir)
+		case errors.Is(err, os.ErrNotExist):
+			parent := filepath.Dir(dir)
+			if info, err := os.Stat(parent); err != nil || !info.IsDir() || !s.sameFS(parent) {
+				return nil
+			}
+			ok = !mkdir || os.Mkdir(dir, 0o700) == nil
+		}
+		return nil
+	})
+	return err == nil && ok
 }
 
 func newShare(path string, init bool, timeout time.Duration) *share {
@@ -56,7 +166,8 @@ func (s *share) do(fn func() error) error {
 // directory, and otherwise next to the file path names, which is the
 // version 1 file. Only the version 2 file is ever written.
 func (s *share) files() (v2, v1 string) {
-	if info, err := os.Stat(s.path); err == nil && info.IsDir() {
+	// A directory that is gone is still the directory it was.
+	if info, err := os.Stat(s.path); (err == nil && info.IsDir()) || (err != nil && s.seen != nil && s.seen.Dir) {
 		return filepath.Join(s.path, poolFileName), filepath.Join(s.path, poolFileV1)
 	}
 	switch {
@@ -100,6 +211,7 @@ func (s *share) read() (*Pool, error) {
 		if err != nil {
 			return fmt.Errorf("share file is not valid JSON: %w", err)
 		}
+		s.note()
 		res <- result{p}
 		return nil
 	})
@@ -318,8 +430,11 @@ func (r *rotator) readShare() (*Pool, bool) {
 	switch {
 	case errors.Is(err, errShareMissing) && r.share.init:
 		return &Pool{Version: poolVersion, fromV1: true}, true
+	case errors.Is(err, errShareMissing) && r.share.restorable(!r.dryRun):
+		r.shareStatus("share file is gone from %s, which this PC has synced with before; creating it again from the local pool", r.share.path)
+		return &Pool{Version: poolVersion, fromV1: true}, true
 	case errors.Is(err, errShareMissing):
-		r.shareStatus("share file %s does not exist; working standalone (run once with -share-init to create it)", r.share.path)
+		r.shareStatus("share file %s does not exist; working standalone (run once with -share-init to create it; it is created again by itself only where this PC has synced with it before)", r.share.path)
 		return nil, false
 	case err != nil:
 		r.shareStatus("share not usable, working standalone: %v", err)

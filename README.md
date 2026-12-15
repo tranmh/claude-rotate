@@ -139,7 +139,8 @@ The share is the truth about who holds which sign-in. Every change of a claim (t
 Details:
 
 - **When the share is away.** If the share is unmounted, unreadable or corrupt, this is logged once. No claim changes until it is back: the PCs keep the sign-ins they hold and go on working with them, nobody takes or gives back a sign-in, and nobody rotates. A `/login` is still captured and held, and reaches the share when it is back. Every share operation has a 15-second timeout. A corrupt share file is never overwritten.
-- **No accidental creation.** The share file is only created with `-share-init`, so an unmounted mount point never gets credentials written into the empty local folder.
+- **No accidental creation.** The share file is first created with `-share-init`, so an unmounted mount point never gets credentials written into the empty local folder.
+- **A share that is emptied heals itself.** If the pool file is gone from a share that a PC has synced with before, for example because the file server cleans up every week, that PC creates it again from its local pool, which holds everything the share held. Its folder is created again too if it went with it, but only that one folder. The other PCs merge their pools in at their next sync, so nothing is lost. The log line is `share file is gone from ...; creating it again from the local pool`. To keep the rule above, the PC remembers which file system the share was on (in `.credentials.rotation.share.json`). On Linux it creates nothing if the folder is now on a different kind of file system, or on one of the PC's own disks under a new device number, which is what an unmounted share looks like. A PC that has never synced with the share, or whose `-share` path was changed, does not create the file.
 - **Cross-PC lock.** Updating the share is a read-merge-write under a lock file (`.credentials.rotation.v2.json.lock`) that only one PC can create at a time. A PC waits up to 10 seconds for it, then retries later. A lock left by a crashed PC is removed after 2 minutes, measured on the file server's clock.
 - **A PC that is silent keeps its sign-ins.** A PC that is switched off, asleep or cut off from the share keeps what it holds, because Claude Code may still be running there. Use `-release` to take a sign-in away from a PC that will not come back soon.
 - **Deleting an account.** The sync never deletes valid sign-ins. To remove one, delete it from the share file and from every PC's local pool.
@@ -155,7 +156,7 @@ A FRITZ!Box can serve as the share, either on a USB stick plugged into it or on 
 | Extra hardware | a stick | none |
 | Path | `FRITZ.NAS\<stick name>\claude-rotate` | `FRITZ.NAS\claude-rotate` |
 | Wear | on the stick, which is replaceable | on the router's own flash, which is not |
-| Factory reset of the box | stick is untouched | may erase the folder; run `-share-init` again |
+| Factory reset of the box | stick is untouched | may erase the folder; the PCs create the pool file again by themselves |
 
 Each PC rewrites the pool file about every 5 minutes, roughly 290 small writes a day per PC. That is little, but it is the reason to prefer a stick. Not every FRITZ!Box has built-in storage; **Home Network → USB / Storage** lists it with its size if yours does (the 6690 Cable is reported to have about 3.4 GB).
 
@@ -240,7 +241,7 @@ Both take `-share` (or `CLAUDE_ROTATE_SHARE`) and `-claude-dir` like the service
 | `-claude-dir` | `~/.claude` or `$CLAUDE_CONFIG_DIR` | Claude config directory |
 | `-purge-invalid-after` | `1440h` (60 days) | delete credentials invalid for longer than this; `0` = never |
 | `-share` | `$CLAUDE_ROTATE_SHARE` | network share: the pool file, or the folder holding it |
-| `-share-init` | off | create the pool file on the share if it is missing |
+| `-share-init` | off | create the pool file on a share that never had one |
 | `-share-timeout` | `15s` | give up on a share operation after this long |
 | `-park-after` | `10m` | give the sign-in back after this long without a Claude Code process; `0` = never |
 | `-status` | off | print every sign-in and exit, see [Commands](#commands) |
@@ -257,6 +258,7 @@ Only one copy can run per config directory; a second one exits with an error.
 | `~/.claude/.credentials.rotation.json` | the pool of version 1; read once to migrate, never written |
 | `~/.claude/.credentials.rotation.id` | this PC's id and name (the host name), as the claims show it |
 | `~/.claude/credentials-rotation.log` | log; contains no tokens. Kept below 5 MB: when it gets there, the oldest lines are dropped and the newest 2.5 MB (about a month with three accounts at one check every 5 minutes) stay |
+| `~/.claude/.credentials.rotation.share.json` | what the share looked like when it was last read, to create its pool file again if the share is emptied |
 | `~/.claude/.credentials.rotation.lock` | single-instance lock |
 | `~/.config/claude-rotate.env` | Linux: share path for the service |
 | `~/.config/.fritz-credentials` | Linux, FRITZ!Box share only: the login `/etc/fstab` uses to mount it |

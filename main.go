@@ -70,6 +70,7 @@ func main() {
 		r := &rotator{dir: *dir, now: time.Now, logf: func(string, ...any) {}}
 		if *sharePath != "" {
 			r.share = newShare(*sharePath, false, *shareTimeout)
+			r.share.track(*dir)
 		}
 		var err error
 		if *status {
@@ -129,6 +130,7 @@ func main() {
 	}
 	if *sharePath != "" {
 		r.share = newShare(*sharePath, *shareInit, *shareTimeout)
+		r.share.track(*dir)
 	}
 	r.warn = func(msg string) {
 		logger.Printf("WARNING: %s", msg)

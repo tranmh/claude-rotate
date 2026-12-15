@@ -160,6 +160,144 @@ func TestShareMissingFileIsNotCreatedWithoutInit(t *testing.T) {
 	}
 }
 
+// tracked is a PC with account A whose share is path and which remembers
+// the share the way the real program does.
+func tracked(t *testing.T, path string, init bool) *fixture {
+	t.Helper()
+	f := newFixture(t, []string{"A"}, nil)
+	f.real["A"] = pct(1, 1)
+	withShare(f, path, init)
+	f.r.share.track(f.dir)
+	return f
+}
+
+func mustCycle(t *testing.T, f *fixture) {
+	t.Helper()
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A share that is emptied gets its pool file back from a PC that has synced
+// with it before, whether the folder survived or not, and whether the share
+// is given as the folder or as the file.
+func TestShareFileThatIsGoneIsCreatedAgain(t *testing.T) {
+	for _, form := range []string{"folder", "file"} {
+		for _, wipe := range []string{"file", "folder"} {
+			t.Run(form+" given, "+wipe+" deleted", func(t *testing.T) {
+				shareDir := filepath.Join(t.TempDir(), "pool")
+				os.Mkdir(shareDir, 0o700)
+				file := filepath.Join(shareDir, poolFileName)
+				path := shareDir
+				if form == "file" {
+					path = file
+				}
+				f := tracked(t, path, true)
+				mustCycle(t, f)
+				f.r.share.init = false
+				mustCycle(t, f)
+
+				if wipe == "file" {
+					os.Remove(file)
+				} else {
+					os.RemoveAll(shareDir)
+				}
+				// The program was restarted in between: the memory is on disk.
+				withShare(f, path, false)
+				f.r.share.track(f.dir)
+				mustCycle(t, f)
+				data, err := os.ReadFile(file)
+				if err != nil {
+					entries, _ := os.ReadDir(filepath.Dir(shareDir))
+					t.Fatalf("share file was not created again: %v; beside it: %v", err, entries)
+				}
+				if p, err := parsePool(data, "share"); err != nil || p.find(k("A")) < 0 {
+					t.Fatalf("share file lacks the sign-in: %v %s", err, data)
+				}
+				if entries, _ := os.ReadDir(filepath.Dir(shareDir)); len(entries) != 1 {
+					t.Fatalf("something was written beside the share folder: %v", entries)
+				}
+			})
+		}
+	}
+}
+
+// A PC that has never read the pool file from the share does not create it,
+// and neither does one that read it from a different share.
+func TestShareFileIsNotCreatedWhereItWasNeverSeen(t *testing.T) {
+	empty := t.TempDir()
+	f := tracked(t, empty, false)
+	mustCycle(t, f)
+	if entries, _ := os.ReadDir(empty); len(entries) != 0 {
+		t.Fatalf("share folder was written to: %v", entries)
+	}
+
+	other := t.TempDir()
+	withShare(f, other, true)
+	f.r.share.track(f.dir)
+	mustCycle(t, f)
+	withShare(f, empty, false)
+	f.r.share.track(f.dir)
+	mustCycle(t, f)
+	if entries, _ := os.ReadDir(empty); len(entries) != 0 {
+		t.Fatalf("share folder was written to after syncing with another share: %v", entries)
+	}
+}
+
+// An unmounted share leaves an empty folder on a local disk where the
+// share was. Nothing is written there.
+func TestShareFileIsNotCreatedOnAnotherFileSystem(t *testing.T) {
+	const cifs, ext4 = 0xFF534D42, 0xEF53
+	cases := []struct {
+		name          string
+		mounted, away fsID
+		local         uint64 // device of this PC's own disk
+		want          bool
+	}{
+		{"unmounted: another kind of file system", fsID{cifs, 50}, fsID{ext4, 1}, 1, false},
+		{"unmounted: same kind, on the local disk", fsID{ext4, 50}, fsID{ext4, 1}, 1, false},
+		{"mounted again with a new device number", fsID{cifs, 50}, fsID{cifs, 51}, 1, true},
+		{"unchanged", fsID{cifs, 50}, fsID{cifs, 50}, 1, true},
+	}
+	defer func() { fsOf = statFS }()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			shareDir := t.TempDir()
+			now := c.mounted
+			fsOf = func(dir string) (fsID, bool) {
+				if strings.HasPrefix(dir, shareDir) {
+					return now, true
+				}
+				return fsID{ext4, c.local}, true
+			}
+			f := tracked(t, shareDir, true)
+			mustCycle(t, f)
+			f.r.share.init = false
+			os.Remove(filepath.Join(shareDir, poolFileName))
+			now = c.away
+			mustCycle(t, f)
+			if _, err := os.Stat(filepath.Join(shareDir, poolFileName)); (err == nil) != c.want {
+				t.Fatalf("share file created = %v, want %v", err == nil, c.want)
+			}
+		})
+	}
+}
+
+// A dry run creates neither the file nor the folder.
+func TestShareDryRunDoesNotCreateAgain(t *testing.T) {
+	shareDir := filepath.Join(t.TempDir(), "pool")
+	os.Mkdir(shareDir, 0o700)
+	f := tracked(t, shareDir, true)
+	mustCycle(t, f)
+	os.RemoveAll(shareDir)
+	f.r.share.init = false
+	f.r.dryRun = true
+	mustCycle(t, f)
+	if _, err := os.Stat(shareDir); err == nil {
+		t.Fatal("dry run created the share folder")
+	}
+}
+
 func TestShareInitCreatesFileAndSecondMachinePullsIt(t *testing.T) {
 	shareDir := t.TempDir()
 	pc1 := newFixture(t, []string{"A"}, nil)

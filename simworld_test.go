@@ -58,6 +58,7 @@ type simOpts struct {
 	// in parallel, together with what the users do in that minute. With
 	// herd, all PCs check in the same minute.
 	concurrent, herd bool
+	track            bool // the PCs remember the share, as the real program does
 	seed             int64
 }
 
@@ -246,6 +247,9 @@ func (p *simPC) boot() {
 	}
 	p.r.share = newShare(w.share, false, 5*time.Second)
 	p.r.share.lockRetry = time.Millisecond
+	if w.o.track {
+		p.r.share.track(p.dir)
+	}
 	p.on = true
 	p.next = w.clock.Now()
 	if !w.o.herd {
