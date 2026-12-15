@@ -74,6 +74,13 @@ type rotator struct {
 
 	purgeAfter time.Duration // delete entries invalid for longer than this; 0 = never
 
+	// Accounts that are not active here are measured when their figure,
+	// from this machine or through the share from another, is older than
+	// idleEvery. idleMeasure nil or idleEvery 0 turns this off.
+	idleMeasure idleMeasureFunc
+	idleEvery   time.Duration
+	idleTried   map[acctKey]time.Time // last attempt, so a failing check is not repeated every cycle
+
 	share      *share // nil when no network share is configured
 	shareState string
 }
@@ -217,6 +224,58 @@ func (r *rotator) measureActive(ctx context.Context, p *Pool, uuid acctKey) (Usa
 	return u, nil
 }
 
+// measureIdle measures the valid accounts other than the active one whose
+// last figure is older than idleEvery. An account that is active on another
+// machine gets a fresh figure through the share every few minutes, so this
+// reaches only accounts that no machine is measuring. A failure is logged and
+// changes nothing: the check is a courtesy, not a verdict on the credential.
+func (r *rotator) measureIdle(ctx context.Context, p *Pool, active acctKey) {
+	if r.idleMeasure == nil || r.idleEvery <= 0 {
+		return
+	}
+	for _, e := range append([]*Entry(nil), p.Credentials...) {
+		key := e.key()
+		if ctx.Err() != nil {
+			return
+		}
+		if e.Invalid || key == active {
+			continue
+		}
+		if e.Usage != nil && r.now().Sub(e.Usage.MeasuredAt) < r.idleEvery {
+			continue
+		}
+		if t, ok := r.idleTried[key]; ok && r.now().Sub(t) < r.idleEvery {
+			continue
+		}
+		if r.dryRun {
+			r.logf("dry run: would measure account %s, which is not active", key)
+			continue
+		}
+		if r.idleTried == nil {
+			r.idleTried = map[acctKey]time.Time{}
+		}
+		r.idleTried[key] = r.now()
+		u, after, err := r.idleMeasure(ctx, e.OAuth)
+		// Keep a renewed credential even when the measurement failed: the
+		// copy in the pool may no longer be accepted.
+		var am oauthMeta
+		if after != nil && json.Unmarshal(after, &am) == nil && am.key() == key && am.validate(r.now()) == nil {
+			var old oauthMeta
+			json.Unmarshal(e.OAuth, &old)
+			if am.AccessToken != old.AccessToken || am.RefreshToken != old.RefreshToken {
+				p.upsert(after, am, r.now())
+				r.logf("account %s (not active): its sign-in was renewed during the check; stored the new copy", key)
+			}
+		}
+		if err != nil {
+			r.logf("account %s (not active): usage not measured: %v", key, err)
+			continue
+		}
+		e.Usage = &u
+		r.logf("account %s (not active): 5h %d%%, week %d%%", key, u.SessionPct, u.WeekPct)
+	}
+}
+
 // cycle runs one capture / measure / rotate pass.
 func (r *rotator) cycle(ctx context.Context) (err error) {
 	p, err := loadPool(r.dir)
@@ -250,6 +309,8 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 		return err
 	}
 	r.logf("account %s: 5h %d%%, week %d%% (threshold %d%%)", active, u.SessionPct, u.WeekPct, r.threshold)
+	// Before deciding: a rotation should see current figures of the others.
+	r.measureIdle(ctx, p, active)
 	if score(&u, r.now()) < r.threshold {
 		r.lastWarn = time.Time{}
 		return nil

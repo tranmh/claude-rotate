@@ -578,3 +578,181 @@ func TestCycleSwitchClearsAccountState(t *testing.T) {
 		})
 	}
 }
+
+// idleFixture is a fixture whose idle measurement returns f.real for the
+// credential it is handed and records which accounts were asked for.
+func idleFixture(t *testing.T, uuids []string, stored map[string]*Usage) (*fixture, *[]string) {
+	t.Helper()
+	f := newFixture(t, uuids, stored)
+	var asked []string
+	f.r.idleEvery = time.Hour
+	f.r.idleMeasure = func(_ context.Context, raw json.RawMessage) (Usage, json.RawMessage, error) {
+		var m oauthMeta
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		asked = append(asked, m.AccountUUID)
+		u, ok := f.real[m.AccountUUID]
+		if !ok {
+			return u, raw, errors.New("no usage configured")
+		}
+		u.MeasuredAt = t0
+		return u, raw, nil
+	}
+	return f, &asked
+}
+
+func TestCycleMeasuresOnlyAccountsNobodyMeasured(t *testing.T) {
+	f, asked := idleFixture(t, []string{"A", "B", "C", "D", "E"}, map[string]*Usage{
+		"B": {SessionPct: 50, MeasuredAt: t0.Add(-10 * time.Minute)}, // fresh, e.g. from another PC
+		"C": {SessionPct: 50, MeasuredAt: t0.Add(-2 * time.Hour)},    // stale
+		// D was never measured; E is invalid.
+	})
+	p, _ := loadPool(f.dir)
+	p.Credentials[4].markInvalid("rejected", t0)
+	if err := savePool(f.dir, p); err != nil {
+		t.Fatal(err)
+	}
+	f.real["A"] = pct(10, 10)
+	f.real["C"] = pct(7, 8)
+	f.real["D"] = pct(3, 4)
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(*asked); got != "[C D]" {
+		t.Fatalf("measured %s, want [C D]", got)
+	}
+	if got := activeUUID(t, f.dir); got != "A" {
+		t.Fatalf("active = %s, want A untouched", got)
+	}
+	p, _ = loadPool(f.dir)
+	if u := p.Credentials[1].Usage; u.SessionPct != 50 {
+		t.Errorf("B's fresh figure was replaced: %+v", u)
+	}
+	if u := p.Credentials[2].Usage; u.SessionPct != 7 || u.WeekPct != 8 || !u.MeasuredAt.Equal(t0) {
+		t.Errorf("C = %+v, want 7/8 measured now", u)
+	}
+	if u := p.Credentials[3].Usage; u == nil || u.SessionPct != 3 {
+		t.Errorf("D = %+v, want 3/4", u)
+	}
+
+	// Within the hour nothing is measured again.
+	*asked = nil
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*asked) != 0 {
+		t.Fatalf("measured %v again within the hour", *asked)
+	}
+}
+
+func TestIdleFailureIsNotRepeatedEveryCycleAndMarksNothing(t *testing.T) {
+	f, asked := idleFixture(t, []string{"A", "B"}, nil)
+	f.real["A"] = pct(10, 10) // B has no figure configured: its check fails
+	now := t0
+	f.r.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		if err := f.r.cycle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(5 * time.Minute)
+	}
+	if got := fmt.Sprint(*asked); got != "[B]" {
+		t.Fatalf("attempts = %s, want one", got)
+	}
+	p, _ := loadPool(f.dir)
+	if p.Credentials[1].Invalid || p.Credentials[1].Usage != nil {
+		t.Fatalf("a failed check changed B: %+v", p.Credentials[1])
+	}
+	now = t0.Add(61 * time.Minute)
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(*asked); got != "[B B]" {
+		t.Fatalf("attempts = %s, want a second one after an hour", got)
+	}
+}
+
+// The CLI renews an expired access token while it measures; the renewed copy
+// must reach the pool, also when the measurement itself failed.
+func TestIdleMeasurementKeepsRenewedCredential(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		f := newFixture(t, []string{"A", "B"}, nil)
+		f.real["A"] = pct(10, 10)
+		f.r.idleEvery = time.Hour
+		f.r.idleMeasure = func(context.Context, json.RawMessage) (Usage, json.RawMessage, error) {
+			if fail {
+				return Usage{}, oauthV("B", 2), fmt.Errorf("429: %w", errTransient)
+			}
+			return Usage{SessionPct: 1, MeasuredAt: t0}, oauthV("B", 2), nil
+		}
+		if err := f.r.cycle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		p, _ := loadPool(f.dir)
+		if tokenOf(t, p.Credentials[1]) != "at-B-2" {
+			t.Errorf("fail=%v: pool still holds the old copy of B", fail)
+		}
+		if (p.Credentials[1].Usage == nil) != fail {
+			t.Errorf("fail=%v: usage = %+v", fail, p.Credentials[1].Usage)
+		}
+	}
+}
+
+// A credential the CLI hands back for a different account is not stored.
+func TestIdleMeasurementIgnoresForeignCredential(t *testing.T) {
+	f := newFixture(t, []string{"A", "B"}, nil)
+	f.real["A"] = pct(10, 10)
+	f.r.idleEvery = time.Hour
+	f.r.idleMeasure = func(context.Context, json.RawMessage) (Usage, json.RawMessage, error) {
+		return Usage{SessionPct: 1, MeasuredAt: t0}, oauthV("Z", 2), nil
+	}
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := loadPool(f.dir)
+	if len(p.Credentials) != 2 || tokenOf(t, p.Credentials[1]) != "at-B-1" {
+		t.Fatalf("pool changed: %d entries", len(p.Credentials))
+	}
+}
+
+// A full account rotates to an idle one on the strength of the figure just measured.
+func TestCycleRotationUsesFreshIdleFigures(t *testing.T) {
+	f, _ := idleFixture(t, []string{"A", "B", "C"}, map[string]*Usage{
+		"B": {SessionPct: 10, MeasuredAt: t0.Add(-2 * time.Hour)}, // looked free two hours ago
+	})
+	f.real["A"] = pct(95, 0)
+	f.real["B"] = pct(97, 0) // is full by now
+	f.real["C"] = pct(5, 0)
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := activeUUID(t, f.dir); got != "C" {
+		t.Fatalf("active = %s, want C", got)
+	}
+	if f.calls != 2 { // A, then C; B was never switched in
+		t.Fatalf("active measurements = %d, want 2", f.calls)
+	}
+}
+
+func TestDryRunMeasuresNoIdleAccount(t *testing.T) {
+	f, asked := idleFixture(t, []string{"A", "B"}, nil)
+	f.real["A"] = pct(10, 10)
+	f.r.dryRun = true
+	if err := f.r.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*asked) != 0 {
+		t.Fatalf("dry run measured %v", *asked)
+	}
+}
+
+// tokenOf returns the access token stored in a pool entry.
+func tokenOf(t *testing.T, e *Entry) string {
+	t.Helper()
+	var m oauthMeta
+	if err := json.Unmarshal(e.OAuth, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m.AccessToken
+}

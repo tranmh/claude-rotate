@@ -47,12 +47,21 @@ Every 5 minutes:
 3. **Rotate.** If either figure is at or above the threshold, the next account in the pool that is below it is written into `.credentials.json` and measured straight away. The switch also removes `oauthAccount` and `cachedUsageUtilization` from Claude Code's state file (`~/.claude.json`): Claude Code rebuilds both from the new credential, and with them left in place `/usage` would go on reporting the previous account's figures for about a minute. If it turns out to be full too, the one after it is tried.
 4. **All full.** If every usable account is at or above the threshold, the least-used one is activated and a warning is sent: a log line, a desktop notification, and an entry in the log file. The warning repeats at most once an hour.
 
-Usage can only be measured for the active account, so figures for the others are last-known values. A stored 5-hour figure older than 5 hours, or a weekly figure older than 7 days, counts as reset.
+`/usage` reports the active account, so the figures of the others are last-known values: from when the account was last active on this PC or, with a share, from the PC it is active on now.
+
+An account that nobody has measured for an hour is measured on the side, without making it active: `claude -p "/usage"` is run against a throwaway config directory (`.rotation-measure-*` inside `~/.claude`, deleted straight after) that holds only a copy of that credential. This happens before the rotation decision, so a switch goes to an account that is known to be free. Details:
+
+- Accounts active on another PC arrive through the share every few minutes and are therefore never measured here. Only accounts that are active nowhere are.
+- If the account's access token had expired, the CLI renews it during the check; the renewed copy replaces the old one in the pool and on the share.
+- A check that fails is logged, changes nothing about the account, and is tried again after an hour.
+- `-idle-interval` sets the hour (for example `-idle-interval 30m`); `-idle-interval 0` turns this off. The usage service refuses clients that ask too often (HTTP 429), so do not set it low.
+
+A stored 5-hour figure older than 5 hours, or a weekly figure older than 7 days, counts as reset.
 
 Every check ends with one log line listing the last-known usage of all accounts, so the log file shows how usage develops over time:
 
 ```
-usage: 81dc3c0d/a19bd524 5h 10% week 19% (now) active | 81dc3c0d/54c391ef 5h 4% week 11% (3m ago) | 8fd66472/54c391ef 5h 0% week 0% (2h ago)
+usage: 81dc3c0d/a19bd524 5h 10% week 19% (now) active | 81dc3c0d/54c391ef 5h 4% week 11% (3m ago) | 8fd66472/54c391ef 5h 0% week 0% (40m ago)
 ```
 
 The time in brackets is the age of the figure; with a share, the figures of accounts that are active on other PCs come from those PCs. `grep 'usage:' ~/.claude/credentials-rotation.log` shows only these lines.

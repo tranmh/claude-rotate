@@ -38,6 +38,7 @@ func main() {
 	dir := flag.String("claude-dir", defaultDir(), "Claude config directory")
 	sharePath := flag.String("share", os.Getenv("CLAUDE_ROTATE_SHARE"), "optional network share: a pool file, or a directory holding "+poolFileName+", synced with the local pool (default $CLAUDE_ROTATE_SHARE)")
 	purgeAfter := flag.Duration("purge-invalid-after", 60*24*time.Hour, "delete credentials that have been invalid for longer than this, locally and on the share (0 = never)")
+	idleEvery := flag.Duration("idle-interval", time.Hour, "measure an account that is not active here when its usage figure is older than this (0 = never)")
 	shareInit := flag.Bool("share-init", false, "create the pool file on the share if it does not exist")
 	shareTimeout := flag.Duration("share-timeout", 15*time.Second, "give up on a share operation after this long")
 	flag.Parse()
@@ -90,6 +91,9 @@ func main() {
 		measure:   cliMeasure(cliDir),
 		now:       time.Now,
 		logf:      logger.Printf,
+
+		idleMeasure: cliMeasureIdle(*dir),
+		idleEvery:   *idleEvery,
 
 		purgeAfter: *purgeAfter,
 	}

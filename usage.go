@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -70,32 +72,73 @@ var errTransient = errors.New("transient failure")
 // measureFunc returns the usage of whichever credential is active right now.
 type measureFunc func(ctx context.Context) (Usage, error)
 
-// cliMeasure measures usage by running `claude -p "/usage"`. configDir is
+// runUsage runs `claude -p "/usage"` and parses its output. configDir is
 // passed to the CLI as CLAUDE_CONFIG_DIR when it is not empty.
+func runUsage(ctx context.Context, configDir string) (Usage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "claude", "-p", "/usage")
+	cmd.Dir = os.TempDir()
+	hideWindow(cmd)
+	if configDir != "" {
+		cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+configDir)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if ctx.Err() != nil || !errors.As(err, &exit) {
+			return Usage{}, fmt.Errorf("claude -p /usage: %w: %w", errTransient, err)
+		}
+		return Usage{}, fmt.Errorf("claude -p /usage: %w: %s", err, snippet(exit.Stderr))
+	}
+	u, err := parseUsage(string(out))
+	if err != nil {
+		return u, fmt.Errorf("%w; output began: %s", err, snippet(out))
+	}
+	u.MeasuredAt = time.Now().UTC()
+	return u, nil
+}
+
+// cliMeasure measures the active credential of configDir, or of the CLI's
+// default directory when configDir is empty.
 func cliMeasure(configDir string) measureFunc {
-	return func(ctx context.Context) (Usage, error) {
-		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "claude", "-p", "/usage")
-		cmd.Dir = os.TempDir()
-		hideWindow(cmd)
-		if configDir != "" {
-			cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+configDir)
-		}
-		out, err := cmd.Output()
-		if err != nil {
-			var exit *exec.ExitError
-			if ctx.Err() != nil || !errors.As(err, &exit) {
-				return Usage{}, fmt.Errorf("claude -p /usage: %w: %w", errTransient, err)
+	return func(ctx context.Context) (Usage, error) { return runUsage(ctx, configDir) }
+}
+
+// idleMeasureFunc returns the usage of a credential that is not the active
+// one, and the credential as the CLI left it: the CLI renews an expired
+// access token, and the renewed copy must replace the old one. after is nil
+// when it could not be read; it can be set even when the measurement failed.
+type idleMeasureFunc func(ctx context.Context, raw json.RawMessage) (u Usage, after json.RawMessage, err error)
+
+// idleDirPattern names the throwaway config directories of cliMeasureIdle.
+const idleDirPattern = ".rotation-measure-*"
+
+// cliMeasureIdle measures a credential without making it the active one: the
+// CLI runs against a throwaway config directory, created inside dir, that
+// holds nothing but a copy of the credential.
+func cliMeasureIdle(dir string) idleMeasureFunc {
+	return func(ctx context.Context, raw json.RawMessage) (Usage, json.RawMessage, error) {
+		// A directory left by a run that was killed holds a credential.
+		if old, _ := filepath.Glob(filepath.Join(dir, idleDirPattern)); len(old) > 0 {
+			for _, d := range old {
+				os.RemoveAll(d)
 			}
-			return Usage{}, fmt.Errorf("claude -p /usage: %w: %s", err, snippet(exit.Stderr))
 		}
-		u, err := parseUsage(string(out))
+		tmp, err := os.MkdirTemp(dir, idleDirPattern) // mode 700
 		if err != nil {
-			return u, fmt.Errorf("%w; output began: %s", err, snippet(out))
+			return Usage{}, nil, fmt.Errorf("%w: %w", errTransient, err)
 		}
-		u.MeasuredAt = time.Now().UTC()
-		return u, nil
+		defer os.RemoveAll(tmp)
+		if err := writeActive(tmp, raw); err != nil {
+			return Usage{}, nil, fmt.Errorf("%w: %w", errTransient, err)
+		}
+		u, err := runUsage(ctx, tmp)
+		after, _, rerr := readActive(tmp)
+		if rerr != nil {
+			after = nil
+		}
+		return u, after, err
 	}
 }
 
