@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -51,31 +52,52 @@ func (s *share) do(fn func() error) error {
 	}
 }
 
-// file resolves the pool file: path itself, or the standard file name inside
-// path when path is a directory.
-func (s *share) file() string {
+// files resolves the pool files on the share: inside path when path is a
+// directory, and otherwise next to the file path names, which is the
+// version 1 file. Only the version 2 file is ever written.
+func (s *share) files() (v2, v1 string) {
 	if info, err := os.Stat(s.path); err == nil && info.IsDir() {
-		return filepath.Join(s.path, poolFileName)
+		return filepath.Join(s.path, poolFileName), filepath.Join(s.path, poolFileV1)
 	}
-	return s.path
+	switch {
+	case strings.HasSuffix(s.path, ".v2.json"):
+		return s.path, strings.TrimSuffix(s.path, ".v2.json") + ".json"
+	case strings.HasSuffix(s.path, ".json"):
+		return strings.TrimSuffix(s.path, ".json") + ".v2.json", s.path
+	}
+	return s.path + ".v2", s.path
 }
 
-// read loads the pool from the share. A missing file is errShareMissing.
+// file is the pool file that is read and written, version 2.
+func (s *share) file() string {
+	v2, _ := s.files()
+	return v2
+}
+
+// read loads the pool from the share. Without a version 2 file the version
+// 1 file is migrated, and the result is marked so that it gets written. A
+// share that has neither is errShareMissing.
 func (s *share) read() (*Pool, error) {
 	type result struct {
 		p *Pool
 	}
 	res := make(chan result, 1)
 	err := s.do(func() error {
-		data, err := os.ReadFile(s.file())
+		v2, v1 := s.files()
+		data, err := os.ReadFile(v2)
+		name := filepath.Base(v2)
+		if errors.Is(err, os.ErrNotExist) {
+			data, err = os.ReadFile(v1)
+			name = filepath.Base(v1)
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			return errShareMissing
 		}
 		if err != nil {
 			return err
 		}
-		p := &Pool{Version: 1}
-		if err := json.Unmarshal(data, p); err != nil {
+		p, err := parsePool(data, name)
+		if err != nil {
 			return fmt.Errorf("share file is not valid JSON: %w", err)
 		}
 		res <- result{p}
@@ -146,47 +168,109 @@ func cloneEntry(e *Entry) *Entry {
 		at := *e.InvalidAt
 		c.InvalidAt = &at
 	}
+	if e.CheckedAt != nil {
+		at := *e.CheckedAt
+		c.CheckedAt = &at
+	}
+	if e.Claim != nil {
+		cl := *e.Claim
+		c.Claim = &cl
+	}
 	return &c
 }
 
-// mergePools merges src into dst and returns the accounts that were new to
-// dst. Per account and organization: the newer credential copy wins, the newer usage figure
-// wins, nothing is ever removed. Merging is idempotent and order-independent,
-// so machines that overwrite each other's share file converge again on their
-// next cycle without any cross-machine locking.
-func mergePools(dst, src *Pool) (added []acctKey) {
+func clonePool(p *Pool) *Pool {
+	c := &Pool{Version: p.Version, fromV1: p.fromV1}
+	for _, e := range p.Credentials {
+		c.Credentials = append(c.Credentials, cloneEntry(e))
+	}
+	return c
+}
+
+// newerTokens returns 1 if the tokens of copy a of a sign-in should replace
+// those of copy b, -1 for the reverse and 0 if both hold the same tokens.
+// The holder raises the revision whenever it stores new tokens, so the
+// higher revision wins. Equal revisions with different tokens only come
+// from PCs that migrated a version 1 pool on their own; then the newer
+// credential decides, and failing that a fixed order, so every PC picks the
+// same copy.
+func newerTokens(a, b *Entry) int {
+	if a.Rev != b.Rev {
+		if a.Rev > b.Rev {
+			return 1
+		}
+		return -1
+	}
+	if bytes.Equal(a.OAuth, b.OAuth) {
+		return 0
+	}
+	aa, ar := a.tokens()
+	ba, br := b.tokens()
+	if aa == ba && ar == br {
+		return 0
+	}
+	if c := compareCopies(a.OAuth, b.OAuth); c != 0 {
+		return c
+	}
+	if ar+aa > br+ba {
+		return 1
+	}
+	return -1
+}
+
+// claimKey orders two different claims with the same revision, which only a
+// bug or a hand-edited file produces, so every PC still picks the same one.
+func claimKey(c *Claim) string {
+	if c == nil {
+		return ""
+	}
+	return c.PC + "|" + c.State + "|" + c.Since.UTC().Format(time.RFC3339Nano)
+}
+
+// mergePools merges src into dst and returns the sign-ins that were new to
+// dst. Per sign-in: the tokens with the higher revision win, the claim with
+// the higher claim revision wins, the newer usage figure wins, nothing is
+// ever removed. Merging is idempotent and order-independent, so pools that
+// are merged both ways end up equal.
+func mergePools(dst, src *Pool) (added []*Entry) {
 	for _, s := range src.Credentials {
-		if s == nil || s.AccountUUID == "" {
+		if s == nil || s.ID == "" || s.AccountUUID == "" {
 			continue
 		}
-		i := dst.find(s.key())
-		if i < 0 {
-			dst.Credentials = append(dst.Credentials, cloneEntry(s))
-			added = append(added, s.key())
+		d := dst.byID(s.ID)
+		if d == nil {
+			c := cloneEntry(s)
+			dst.Credentials = append(dst.Credentials, c)
+			added = append(added, c)
 			continue
 		}
-		d := dst.Credentials[i]
-		cmp := compareCopies(s.OAuth, d.OAuth)
+		cmp := newerTokens(s, d)
 		switch {
 		case cmp > 0:
 			// A newer copy brings its own validity with it.
 			c := cloneEntry(s)
-			d.OAuth, d.OrganizationUUID, d.SubscriptionType, d.CapturedAt = c.OAuth, c.OrganizationUUID, c.SubscriptionType, c.CapturedAt
+			d.OAuth, d.Rev, d.OrganizationUUID, d.SubscriptionType, d.CapturedAt = c.OAuth, c.Rev, c.OrganizationUUID, c.SubscriptionType, c.CapturedAt
 			d.Invalid, d.InvalidReason, d.InvalidAt = c.Invalid, c.InvalidReason, c.InvalidAt
 		case cmp == 0 && s.Invalid != d.Invalid:
 			// Same copy, different verdicts: the later observation wins. A
-			// successful usage measurement counts as proof of validity.
+			// successful use of this sign-in counts as proof of validity;
+			// at the same moment the verdict wins, because a /logout right
+			// after a measurement is recorded with the same time.
 			inv, ok := s, d
 			if d.Invalid {
 				inv, ok = d, s
 			}
-			invalidWins := inv.InvalidAt != nil && (ok.Usage == nil || inv.InvalidAt.After(ok.Usage.MeasuredAt))
+			invalidWins := inv.InvalidAt != nil && (ok.CheckedAt == nil || !inv.InvalidAt.Before(*ok.CheckedAt))
 			if invalidWins {
 				at := *inv.InvalidAt
 				d.Invalid, d.InvalidReason, d.InvalidAt = true, inv.InvalidReason, &at
 			} else {
 				d.Invalid, d.InvalidReason, d.InvalidAt = false, "", nil
 			}
+		}
+		if s.ClaimRev > d.ClaimRev || (s.ClaimRev == d.ClaimRev && claimKey(s.Claim) > claimKey(d.Claim)) {
+			c := cloneEntry(s)
+			d.Claim, d.ClaimRev = c.Claim, c.ClaimRev
 		}
 		// Names are learned on a machine that was logged in with the account.
 		if d.EmailAddress == "" {
@@ -198,6 +282,10 @@ func mergePools(dst, src *Pool) (added []acctKey) {
 		if s.Usage != nil && (d.Usage == nil || s.Usage.MeasuredAt.After(d.Usage.MeasuredAt)) {
 			u := *s.Usage
 			d.Usage = &u
+		}
+		if s.CheckedAt != nil && (d.CheckedAt == nil || s.CheckedAt.After(*d.CheckedAt)) && newerTokens(s, d) == 0 {
+			at := *s.CheckedAt
+			d.CheckedAt = &at
 		}
 	}
 	return added
@@ -229,7 +317,7 @@ func (r *rotator) readShare() (*Pool, bool) {
 	remote, err := r.share.read()
 	switch {
 	case errors.Is(err, errShareMissing) && r.share.init:
-		return &Pool{Version: 1}, true
+		return &Pool{Version: poolVersion, fromV1: true}, true
 	case errors.Is(err, errShareMissing):
 		r.shareStatus("share file %s does not exist; working standalone (run once with -share-init to create it)", r.share.path)
 		return nil, false
@@ -244,15 +332,19 @@ func (r *rotator) readShare() (*Pool, bool) {
 // anything p has, i.e. whether the share file needs rewriting. remote is
 // turned into the pool that should be written.
 func (r *rotator) pull(p, remote *Pool) (push bool) {
-	before, _ := marshalPool(remote)
-	for _, uuid := range mergePools(p, remote) {
-		r.logf("share: received account %s", p.label(uuid))
-	}
-	r.purge(p)
+	r.mergeIn(p, remote)
 	mergePools(remote, p)
 	remote.purgeInvalid(r.now(), r.purgeAfter)
-	after, err := marshalPool(remote)
-	return err == nil && !bytes.Equal(before, after)
+	return remote.changed()
+}
+
+// mergeIn merges the share's pool into p, logs what is new and applies the
+// purge rule.
+func (r *rotator) mergeIn(p, remote *Pool) {
+	for _, e := range mergePools(p, remote) {
+		r.logf("share: received %s", e.signIn())
+	}
+	r.purge(p)
 }
 
 // syncShare exchanges credentials with the network share: everything on the
@@ -270,6 +362,7 @@ func (r *rotator) syncShare(p *Pool) {
 	if !ok {
 		return
 	}
+	r.lastShare = r.now()
 	r.share.sweep()
 	if !r.pull(p, remote) || r.dryRun {
 		r.shareStatus("share in sync: %s", r.share.path)
@@ -303,4 +396,180 @@ func (r *rotator) shareStatus(format string, args ...any) {
 		r.shareState = msg
 		r.logf("%s", msg)
 	}
+}
+
+// Errors of the claim transaction.
+var (
+	errShareAway = errors.New("the share cannot be used right now")
+	errDryRun    = errors.New("dry run")
+	errGone      = errors.New("the sign-in is no longer in the pool")
+)
+
+// heldError says that another PC holds the sign-in.
+type heldError struct{ claim Claim }
+
+func (e *heldError) Error() string {
+	return fmt.Sprintf("held by %s (%s since %s)", e.claim.Name, e.claim.State, e.claim.Since.Local().Format("2006-01-02 15:04"))
+}
+
+// claimTx changes claims as one transaction: under the cross-machine lock
+// it reads the share, merges it into a copy of p, lets change make its
+// change there, and writes the result to the share. Only when that write
+// succeeds does p take the result, so a failed transaction changes nothing
+// but what p learned from the share. The share is the truth about claims:
+// change sees the claims as they are on the share at that moment, which
+// makes taking a sign-in a compare-and-set. Without a share the local pool
+// is the truth and change is applied to it directly. With a share that
+// cannot be used, the transaction fails with errShareAway and the caller
+// must leave every claim as it is.
+func (r *rotator) claimTx(p *Pool, change func(p *Pool) error) error {
+	if r.dryRun {
+		return errDryRun
+	}
+	if r.share == nil {
+		work := clonePool(p)
+		if err := change(work); err != nil {
+			return err
+		}
+		p.Credentials = work.Credentials
+		return savePool(r.dir, p)
+	}
+	token, err := r.share.lock()
+	if err != nil {
+		r.shareStatus("share not usable, claims stay as they are: %v", err)
+		return fmt.Errorf("%w: %v", errShareAway, err)
+	}
+	defer r.share.unlock(token)
+	remote, ok := r.readShare()
+	if !ok {
+		return errShareAway
+	}
+	r.lastShare = r.now()
+	work := clonePool(p)
+	r.mergeIn(work, remote)
+	if err := change(work); err != nil {
+		r.mergeIn(p, remote)
+		return err
+	}
+	if err := r.share.write(work, token); err != nil {
+		r.shareStatus("share not usable, claims stay as they are: %v", err)
+		return fmt.Errorf("%w: %v", errShareAway, err)
+	}
+	r.shareStatus("share in sync: %s", r.share.path)
+	p.Credentials = work.Credentials
+	if err := r.save(p); err != nil {
+		r.logf("save pool: %v", err)
+	}
+	return nil
+}
+
+// setClaim sets the claim of sign-in id to this PC in the given state, or
+// releases it when state is "". It fails with a *heldError if another PC
+// holds the sign-in, and refuses to take an invalid one.
+func (r *rotator) setClaim(p *Pool, id, state string) error {
+	return r.claimTx(p, func(p *Pool) error {
+		e := p.byID(id)
+		if e == nil {
+			return errGone
+		}
+		if e.Claim != nil && e.Claim.PC != r.pcID {
+			return &heldError{*e.Claim}
+		}
+		switch {
+		case state == "" && e.Claim == nil:
+			return nil
+		case state == "":
+			e.Claim = nil
+		case e.Claim == nil && e.Invalid:
+			return fmt.Errorf("%s is invalid: %s", e.signIn(), e.InvalidReason)
+		case e.Claim != nil && e.Claim.State == state:
+			return nil
+		case e.Claim != nil:
+			e.Claim = &Claim{PC: r.pcID, Name: r.pcName, Since: e.Claim.Since, State: state}
+		default:
+			e.Claim = &Claim{PC: r.pcID, Name: r.pcName, Since: r.now().UTC(), State: state}
+		}
+		e.ClaimRev++
+		return nil
+	})
+}
+
+// addClaimed adds a sign-in the pool did not know, claimed active by this
+// PC. Nobody else can hold a sign-in that only this PC has seen, so with
+// the share away it is added to the local pool and published once the
+// share is back.
+func (r *rotator) addClaimed(p *Pool, e *Entry) (*Entry, error) {
+	e.Claim = &Claim{PC: r.pcID, Name: r.pcName, Since: r.now().UTC(), State: claimActive}
+	e.ClaimRev = 1
+	err := r.claimTx(p, func(p *Pool) error {
+		p.Credentials = append(p.Credentials, cloneEntry(e))
+		return nil
+	})
+	if errors.Is(err, errShareAway) {
+		p.Credentials = append(p.Credentials, e)
+		err = r.save(p)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("add %s: %w", e.signIn(), err)
+	}
+	return p.byID(e.ID), nil
+}
+
+// releaseMatching removes every claim that matches target from the pool on
+// the share, or from the local pool without a share: target is the name of
+// a PC, the id (or its start) of a sign-in, or the start of an account
+// label. It returns the sign-ins it released. It does not touch the local
+// pool when there is a share: the rotator running on this PC merges the
+// change from the share like any other.
+func releaseMatching(r *rotator, target string) ([]*Entry, error) {
+	match := func(e *Entry) bool {
+		switch {
+		case e.Claim == nil || target == "":
+			return false
+		case e.Claim.Name == target || e.Claim.PC == target:
+			return true
+		case len(target) >= 4 && strings.HasPrefix(e.ID, target):
+			return true
+		}
+		return strings.HasPrefix(e.label(), target)
+	}
+	release := func(p *Pool) ([]*Entry, error) {
+		var released []*Entry
+		for _, e := range p.Credentials {
+			if match(e) {
+				released = append(released, cloneEntry(e))
+				e.Claim = nil
+				e.ClaimRev++
+			}
+		}
+		if len(released) == 0 {
+			return nil, fmt.Errorf("no claim matches %q", target)
+		}
+		return released, nil
+	}
+	if r.share == nil {
+		p, err := loadPool(r.dir)
+		if err != nil {
+			return nil, err
+		}
+		released, err := release(p)
+		if err != nil {
+			return nil, err
+		}
+		return released, savePool(r.dir, p)
+	}
+	token, err := r.share.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer r.share.unlock(token)
+	remote, err := r.share.read()
+	if err != nil {
+		return nil, err
+	}
+	released, err := release(remote)
+	if err != nil {
+		return nil, err
+	}
+	return released, r.share.write(remote, token)
 }

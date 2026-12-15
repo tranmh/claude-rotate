@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,48 +67,58 @@ func TestSimSwitchRecordsTheNewAccountsOwnFigures(t *testing.T) {
 	w.settle()
 }
 
-// 3. Everything full: the least-used account is used and a warning is sent,
-// at most once an hour per PC.
+// 3. Everything full: the least-used free account is used and a warning is
+// sent, at most once an hour per PC. Two PCs cannot both be on it.
 func TestSimAllAccountsFullWarns(t *testing.T) {
 	t.Parallel()
 	w := newSimWorld(t, simDefaults(2, 3))
 	w.setup()
 	for i, k := range w.keys {
-		w.fill(k, 92+2*i) // keys[0] is the least used
+		w.fill(k, 92+2*i) // keys[0] is the least used, and free after setup
 	}
 	w.run(3 * time.Hour)
+	on := 0
 	for _, p := range w.pcs {
-		if n := len(p.warns); n < 1 || n > 4 {
+		if n := len(p.warnings()); n < 1 || n > 4 {
 			w.find("%s sent %d warnings in 3 hours of everything being full, want 1 to 4", p.name(), n)
 		}
-		if p.active() != w.keys[0] {
-			w.find("%s is on %s, the least used is %s", p.name(), p.active(), w.keys[0])
+		if p.active() == w.keys[0] {
+			on++
 		}
+	}
+	if on != 1 {
+		w.find("%d PCs are on the least-used account %s, want 1", on, w.keys[0])
 	}
 	w.checkNow()
 }
 
-// 4. One PC is off for a night: the other takes over measuring its account
-// and hands back when it returns.
+// 4. One PC is switched off for a night while it holds a sign-in. Nobody
+// takes or measures that sign-in meanwhile (a claim ends only when its
+// holder gives it back), and the PC goes on with it when it returns.
 func TestSimShutdownAndReturn(t *testing.T) {
 	t.Parallel()
-	w := newSimWorld(t, simDefaults(2, 3))
+	w := newSimWorld(t, simDefaults(3, 2))
 	w.setup()
-	p0, p1 := w.pcs[0], w.pcs[1]
+	p1, p2 := w.pcs[1], w.pcs[2]
 	theirs := p1.active()
-	p1.shutdown()
+	p1.powerOff()
 	w.fill(theirs, 40)
-	w.within("the running PC measures the absent PC's account", 90*time.Minute, func() string {
-		if e := poolGet(p0.pool(), theirs); e == nil || e.Usage == nil || e.Usage.SessionPct != 40 {
-			return "pc00 has not measured " + theirs + " at 40%"
-		}
-		return ""
-	})
 	w.run(14 * time.Hour) // longer than an access token lives
+	if p2.active() == theirs {
+		w.find("pc02 took %s, which the switched-off pc01 holds", theirs)
+	}
+	for _, p := range []*simPC{w.pcs[0], p2} {
+		if e := poolGet(p.pool(), theirs); e != nil && e.Usage != nil && e.Usage.SessionPct == 40 {
+			w.find("%s measured %s, which the switched-off pc01 holds", p.name(), theirs)
+		}
+	}
 	p1.boot()
-	w.run(6 * time.Minute) // its first check
+	p1.startClaude()
+	if p1.active() != theirs {
+		w.find("pc01 is on %q after returning, want its own %s", p1.active(), theirs)
+	}
 	if err := p1.work(1, 0); err != nil {
-		w.find("pc01 cannot work after its first check on returning: %v", err)
+		w.find("pc01 cannot work on returning: %v", err)
 	}
 	w.settle()
 }
@@ -135,10 +147,10 @@ func TestSimLogoutThenLogin(t *testing.T) {
 		return ""
 	})
 	w.pcs[2].login(gone)
-	w.within("the account is valid everywhere after a new login", time.Hour, func() string {
+	w.within("the account has a valid sign-in everywhere after a new login", time.Hour, func() string {
 		for _, q := range w.pcs {
-			if e := poolGet(q.pool(), gone); e == nil || e.Invalid {
-				return q.name() + " still has " + gone + " as invalid"
+			if poolValid(q.pool(), gone) == nil {
+				return q.name() + " has no valid sign-in of " + gone
 			}
 		}
 		return ""
@@ -146,10 +158,13 @@ func TestSimLogoutThenLogin(t *testing.T) {
 	w.settle()
 }
 
-// 6. A new PC needs the share but no login of its own.
+// 6. A new PC needs the share but no login of its own: all sign-ins were
+// made on the first PC, and the others take free ones from the pool when
+// Claude starts on them.
 func TestSimNewPCLogsInFromShare(t *testing.T) {
 	t.Parallel()
-	w := newSimWorld(t, simDefaults(5, 2))
+	w := newSimWorld(t, simDefaults(3, 3))
+	w.loginOn = func(int) *simPC { return w.pcs[0] }
 	w.setup()
 	for _, p := range w.pcs {
 		if err := p.work(1, 0); err != nil {
@@ -159,7 +174,10 @@ func TestSimNewPCLogsInFromShare(t *testing.T) {
 	w.settle()
 }
 
-// 7. The share is away for hours and comes back.
+// 7. The share is away for hours and comes back. The PCs keep their
+// sign-ins and go on working; nobody takes, gives back or rotates, because
+// that needs the share's confirmation. Once it is back, the full PC
+// rotates.
 func TestSimShareOutage(t *testing.T) {
 	t.Parallel()
 	w := newSimWorld(t, simDefaults(3, 4))
@@ -168,28 +186,41 @@ func TestSimShareOutage(t *testing.T) {
 	if err := os.Rename(w.share, away); err != nil {
 		t.Fatal(err)
 	}
-	before := w.pcs[0].active()
-	w.fill(before, 95)
-	w.within("a PC rotates without the share", 15*time.Minute, func() string {
-		if w.pcs[0].active() == before {
-			return "pc00 is still on " + before
-		}
-		return ""
-	})
+	before := map[*simPC]string{}
+	for _, p := range w.pcs {
+		before[p] = p.active()
+	}
+	w.fill(before[w.pcs[0]], 95)
 	w.onMinute = func(m int) {
 		if m%20 == 0 {
 			for _, p := range w.pcs {
-				p.work(2, 0)
+				if err := p.work(2, 0); err != nil && p != w.pcs[0] {
+					w.find("%s cannot work while the share is away: %v", p.name(), err)
+				}
 			}
 		}
 	}
 	w.run(12 * time.Hour)
+	for _, p := range w.pcs {
+		if p.active() != before[p] {
+			w.find("%s changed from %s to %s while the share was away", p.name(), before[p], p.active())
+		}
+	}
 	if _, err := os.Stat(w.share); err == nil {
 		w.find("a PC created the share folder itself while the share was away")
 	}
 	if err := os.Rename(away, w.share); err != nil {
 		t.Fatal(err)
 	}
+	w.onMinute = nil
+	w.fill(before[w.pcs[0]], 95) // its five hours have ended meanwhile
+	w.within("the full PC rotates once the share is back", 15*time.Minute, func() string {
+		if a := w.pcs[0].active(); a == before[w.pcs[0]] {
+			return "pc00 is still on " + a
+		}
+		return ""
+	})
+	w.pcs[0].restartClaude() // the user notices the limit and restarts Claude
 	w.settle()
 }
 
@@ -239,8 +270,10 @@ func TestSimRateLimitByLoad(t *testing.T) {
 	w.settle()
 }
 
-// 10. More PCs than licenses for days: several PCs share one account and
-// each renews its sign-in. Nobody may end up logged out.
+// 10. More PCs than sign-ins for days: four PCs, one sign-in. It is with
+// one PC at a time. Users close Claude now and then; a PC that has not run
+// Claude for ten minutes gives the sign-in back and another PC with Claude
+// open takes it. It survives three days of renewals on changing PCs.
 func TestSimManyPCsOneAccount(t *testing.T) {
 	t.Parallel()
 	for _, concurrent := range []bool{false, true} {
@@ -248,24 +281,42 @@ func TestSimManyPCsOneAccount(t *testing.T) {
 		o.concurrent, o.herd = concurrent, concurrent
 		w := newSimWorld(t, o)
 		w.setup()
-		failed := 0
+		holders := map[string]bool{}
 		w.onMinute = func(m int) {
 			if m%10 == 0 {
 				for _, p := range w.pcs {
-					if p.work(0, 0) != nil {
-						failed++
+					p.work(0, 0)
+				}
+			}
+			if m%180 == 0 { // the holder's user goes home for an hour
+				for _, p := range w.pcs {
+					if p.active() != "" {
+						holders[p.name()] = true
+						p.closeClaude()
+					}
+				}
+			}
+			if m%180 == 60 {
+				for _, p := range w.pcs {
+					if !p.claudeOpen() {
+						p.startClaude()
 					}
 				}
 			}
 		}
 		w.run(3 * day)
-		t.Logf("concurrent=%v: %d of %d work attempts failed", concurrent, failed, 3*144*4)
 		w.onMinute = nil
-		w.run(15 * time.Minute)
+		if len(holders) < 2 {
+			w.find("concurrent=%v: the sign-in never moved to another PC: %v", concurrent, holders)
+		}
+		working := 0
 		for _, p := range w.pcs {
-			if err := p.work(0, 0); err != nil {
-				w.find("concurrent=%v: %s cannot work after three days on a shared account: %v", concurrent, p.name(), err)
+			if p.work(0, 0) == nil {
+				working++
 			}
+		}
+		if working != 1 {
+			w.find("concurrent=%v: %d PCs can work after three days, want exactly 1", concurrent, working)
 		}
 		w.settle()
 	}
@@ -344,6 +395,8 @@ func TestSimWindowResetMakesAccountUsableAgain(t *testing.T) {
 		return ""
 	})
 	second := p.active()
+	// An open window keeps the first account's sign-in until it is closed.
+	p.restartClaude()
 	w.run(5*time.Hour + 10*time.Minute) // the first account's window ends
 	if s, _ := w.truth(first); s != 0 {
 		t.Fatalf("test setup: %s should have reset, is at %d%%", first, s)
@@ -366,6 +419,11 @@ func TestSimWeeklyLimit(t *testing.T) {
 	w.setup()
 	p := w.pcs[0]
 	first := p.active()
+	w.onMinute = func(m int) {
+		if m%30 == 0 {
+			p.workOrRestart(0, 0) // the user is there; Claude renews its sign-in
+		}
+	}
 	w.view(func(sw *sim.World) { sw.SetUsage(sw.Accounts[first], 5, 93) })
 	w.within("switch away at 93% of the week", 15*time.Minute, func() string {
 		if p.active() == first {
@@ -374,6 +432,7 @@ func TestSimWeeklyLimit(t *testing.T) {
 		return ""
 	})
 	second := p.active()
+	p.restartClaude() // an open window keeps the first account's sign-in until it is closed
 	w.run(2 * day)
 	w.fill(second, 91) // full too, but less so than the first one's week
 	w.run(30 * time.Minute)
@@ -411,8 +470,8 @@ func TestSimSignInExpiryAndPurge(t *testing.T) {
 	w.pcs[1].login(w.keys[1])
 	w.within("a new login revives the account everywhere", time.Hour, func() string {
 		for _, p := range w.pcs {
-			if e := poolGet(p.pool(), kept); e == nil || e.Invalid {
-				return p.name() + " still has " + kept + " as invalid"
+			if poolValid(p.pool(), kept) == nil {
+				return p.name() + " has no valid sign-in of " + kept
 			}
 		}
 		return ""
@@ -447,15 +506,18 @@ func TestSimBusyUsersAreNotBlocked(t *testing.T) {
 			if m%3 != i%3 {
 				continue
 			}
-			err := p.work(3, 0) // 100% in 100 minutes
+			err := p.workOrRestart(3, 0) // 100% in 100 minutes
 			if err == nil {
 				blockedFor[i] = 0
 				continue
 			}
+			// Only an account with a sign-in that no other PC holds
+			// could have helped.
 			free := false
+			held := w.heldElsewhere(p)
 			w.view(func(sw *sim.World) {
 				for _, k := range w.keys {
-					if a := sw.Accounts[k]; a.Session < 90 && a.Week < 90 {
+					if a := sw.Accounts[k]; a.Session < 90 && a.Week < 90 && !held[k] {
 						free = true
 					}
 				}
@@ -468,9 +530,13 @@ func TestSimBusyUsersAreNotBlocked(t *testing.T) {
 			if blockedFor[i] > worst && blockedFor[i] > 15 && os.Getenv("SIM_DEBUG") != "" {
 				w.view(func(sw *sim.World) {
 					t.Logf("%s %s blocked %d min on %s", w.clock.Now().Format("01-02 15:04"), p.name(), blockedFor[i], p.active())
+					pl := p.pool()
 					for _, k := range w.keys {
-						e := poolGet(p.pool(), k)
-						t.Logf("   %s truth %d/%d  believed %d/%d measured %s invalid=%v", k, sw.Accounts[k].Session, sw.Accounts[k].Week, e.Usage.SessionPct, e.Usage.WeekPct, e.Usage.MeasuredAt.Format("15:04"), e.Invalid)
+						e, u := poolGet(pl, k), pl.accountUsage(poolGet(pl, k).key())
+						if u == nil {
+							u = &Usage{}
+						}
+						t.Logf("   %s truth %d/%d  believed %d/%d measured %s invalid=%v claim=%+v", k, sw.Accounts[k].Session, sw.Accounts[k].Week, u.SessionPct, u.WeekPct, u.MeasuredAt.Format("15:04"), e.Invalid, e.Claim)
 					}
 				})
 			}
@@ -505,23 +571,13 @@ func soak(t *testing.T, o simOpts, d time.Duration) {
 	away := w.share + ".away"
 	shareAway := false
 	loggedOut := map[string]bool{}
-	// A /login is captured at the next check. A second /login on the same
-	// PC before that replaces the first one unseen, which is documented, so
-	// the simulated users leave six minutes between two.
-	lastLogin := map[*simPC]int{}
-	login := func(p *simPC, m int, key string) bool {
-		if last, ok := lastLogin[p]; ok && m-last < 6 {
-			return false
-		}
-		lastLogin[p] = m
-		p.check() // see TestSimKnownLimitRenewalLostByQuickLogin
-		p.login(key)
-		return true
-	}
 	w.onMinute = func(m int) {
 		for _, p := range w.pcs {
-			if p.on && r.Intn(4) == 0 {
-				p.work(1+r.Intn(6), r.Intn(8)/7)
+			// Users work in Claude when it is open, and restart it when
+			// it stops them: an open window keeps the sign-in it started
+			// with until it is closed.
+			if p.on && p.claudeOpen() && r.Intn(4) == 0 {
+				p.workOrRestart(1+r.Intn(6), r.Intn(8)/7)
 			}
 		}
 		p := w.pcs[r.Intn(len(w.pcs))]
@@ -532,9 +588,10 @@ func soak(t *testing.T, o simOpts, d time.Duration) {
 		switch {
 		case x < 10: // off for the night, or back
 			if p.on {
-				p.shutdown()
+				p.powerOff()
 			} else {
 				p.boot()
+				p.startClaude()
 			}
 		case x < 14:
 			if shareAway {
@@ -547,23 +604,27 @@ func soak(t *testing.T, o simOpts, d time.Duration) {
 			w.view(func(sw *sim.World) { sw.Config.Force429 = !sw.Config.Force429 })
 		case x < 21:
 			if k := p.active(); k != "" && len(loggedOut) < o.licenses-1 {
-				p.check() // see TestSimKnownLimitRenewalLostByQuickLogin
 				p.logout()
 				loggedOut[k] = true
 			}
 		case x < 26:
 			for _, k := range w.keys { // in a fixed order, for repeatable runs
 				if loggedOut[k] {
-					if login(p, m, k) {
-						delete(loggedOut, k)
-					}
+					p.login(k) // the fast check sees it within seconds
+					delete(loggedOut, k)
 					break
 				}
 			}
 		case x < 29:
-			login(p, m, w.keys[r.Intn(len(w.keys))])
+			p.login(w.keys[r.Intn(len(w.keys))]) // one more sign-in
 		case x < 33:
 			w.fill(w.keys[r.Intn(len(w.keys))], 85+r.Intn(15))
+		case x < 45: // the user closes Claude for a while, or opens it
+			if p.claudeOpen() {
+				p.closeClaude()
+			} else {
+				p.startClaude()
+			}
 		}
 		if m%45 == 0 {
 			w.checkNow()
@@ -579,6 +640,9 @@ func soak(t *testing.T, o simOpts, d time.Duration) {
 	for _, p := range w.pcs {
 		if !p.on {
 			p.boot()
+		}
+		if !p.claudeOpen() {
+			p.startClaude()
 		}
 	}
 	w.settle()
@@ -640,16 +704,14 @@ func TestSimMatrixConcurrent(t *testing.T) {
 // instead of being skipped: run with SIM_KNOWN=1 to see them.
 func knownLimits() bool { return os.Getenv("SIM_KNOWN") != "" }
 
-// Known limit. Claude Code renews a sign-in about every eight hours and
-// writes the renewed credential to the credential file; the rotator copies
-// it into the pool at its next check. A /login as another account before
-// that check replaces the file, and the renewed credential is gone. If the
-// service accepts a refresh token only once, the copy in the pool is dead
-// and the account needs a new /login.
-func TestSimKnownLimitRenewalLostByQuickLogin(t *testing.T) {
-	if !knownLimits() {
-		t.Skip("known limit; run with SIM_KNOWN=1")
-	}
+// Exclusive sign-ins, scenario 11. Claude Code renews a sign-in about every
+// eight hours and writes the renewed credential to the credential file. The
+// fast check copies it into the pool within two seconds, so a /login as
+// another account a few seconds later loses nothing: the account that was
+// renewed stays usable. (A /login within the same two seconds would still
+// lose the renewal; the user cannot type that fast.)
+func TestSimExclusiveRenewalThenQuickLogin(t *testing.T) {
+	t.Parallel()
 	w := newSimWorld(t, simDefaults(1, 2))
 	w.setup()
 	p := w.pcs[0]
@@ -663,6 +725,427 @@ func TestSimKnownLimitRenewalLostByQuickLogin(t *testing.T) {
 	if err := p.work(1, 0); err != nil {
 		t.Fatal(err) // Claude Code renews the sign-in
 	}
-	p.login(other) // within the same five minutes
+	p.login(other) // seconds later, in the same window
+	if p.active() != other {
+		w.find("pc00 is on %q after /login as %s", p.active(), other)
+	}
+	// The renewed sign-in drains until the window that had it is closed.
+	p.restartClaude()
+	w.fill(other, 95)
+	w.within("back on the renewed account", 15*time.Minute, func() string {
+		if a := p.active(); a != first {
+			return "pc00 is on " + a
+		}
+		return ""
+	})
+	p.restartClaude()
+	if err := p.work(1, 0); err != nil {
+		w.find("the renewed account cannot be used after the /login: %v", err)
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 1: the failure of 2026-12-15. Two PCs, one
+// sign-in, Claude open on both. Claude Code on one PC renews the sign-in;
+// the other must not hold it, or its use of the old refresh token ends the
+// sign-in for both.
+func TestSimExclusiveOneSignInTwoPCs(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(2, 1))
+	w.setup()
+	w.onMinute = func(m int) {
+		if m%30 == 0 {
+			for _, p := range w.pcs {
+				p.work(1, 0)
+			}
+		}
+	}
+	w.run(10 * time.Hour) // longer than an access token lives: every holder renews
+	holders := 0
+	for _, p := range w.pcs {
+		if p.active() != "" {
+			holders++
+		}
+	}
+	if holders != 1 {
+		w.find("%d PCs hold the only sign-in, want 1", holders)
+	}
+	e0, e1 := w.pcs[0].work(1, 0), w.pcs[1].work(1, 0)
+	if e0 != nil && e1 != nil {
+		w.find("no PC can work: %v; %v", e0, e1)
+	}
+	// The PC without a sign-in is told which account needs another /login.
+	told := false
+	for _, p := range w.pcs {
+		for _, msg := range p.warnings() {
+			if strings.Contains(msg, "/login") {
+				told = true
+			}
+		}
+	}
+	if !told {
+		w.find("the PC without a sign-in was not told to /login once more")
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 2. Three PCs, two accounts with one sign-in
+// each: two PCs work, the third is told what to do. It gets a sign-in when
+// another PC has closed Claude for ten minutes.
+func TestSimExclusiveThirdPCWaits(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(3, 2))
+	w.setup()
+	p0, p2 := w.pcs[0], w.pcs[2]
+	if p2.active() != "" {
+		w.find("pc02 holds %s, but both sign-ins are with pc00 and pc01", p2.active())
+	}
+	if !p2.warned("no sign-in is free") || !p2.warned("/login") {
+		w.find("pc02 was not told that no sign-in is free and which account needs another /login: %q", p2.warnings())
+	}
+	held := p0.active()
+	p0.closeClaude()
+	w.run(9 * time.Minute)
+	if p2.active() != "" || p0.active() != held {
+		w.find("pc00's sign-in moved before ten minutes without Claude: pc00 %q, pc02 %q", p0.active(), p2.active())
+	}
+	w.within("pc02 takes the sign-in pc00 gave back", 4*time.Minute, func() string {
+		if a := p2.active(); a != held {
+			return "pc02 is on " + fmt.Sprintf("%q", a)
+		}
+		return ""
+	})
+	if p0.active() != "" {
+		w.find("pc00 still has %s in its credential file", p0.active())
+	}
+	if err := p2.workOrRestart(1, 0); err != nil {
+		w.find("pc02 cannot work with the sign-in it got: %v", err)
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 3. Three PCs, two accounts, three sign-ins:
+// a second /login as the first account on the third PC makes a second
+// sign-in, and all three PCs work at once.
+func TestSimExclusiveSecondSignInOfAnAccount(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(3, 2))
+	w.setup()
+	p2 := w.pcs[2]
+	p2.login(w.keys[0])
+	if p2.active() != w.keys[0] {
+		w.find("pc02 is on %q after its /login as %s", p2.active(), w.keys[0])
+	}
+	failed := 0
+	w.onMinute = func(m int) {
+		if m%10 == 0 {
+			for _, p := range w.pcs {
+				if p.work(1, 0) != nil {
+					failed++
+				}
+			}
+		}
+	}
+	w.run(12 * time.Hour)
+	if failed > 0 {
+		w.find("%d work attempts failed with three sign-ins for three PCs", failed)
+	}
+	if n := len(w.claims(w.keys[0])); n != 2 {
+		w.find("%d sign-ins of %s are held, want 2: %v", n, w.keys[0], w.claims(w.keys[0]))
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 4. The active account is full and the only
+// other account is below the threshold, but its only sign-in is held by
+// another PC: the PC stays where it is and says which account needs
+// another /login.
+func TestSimExclusiveRotationTargetHeld(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(2, 2))
+	w.setup()
+	p0, p1 := w.pcs[0], w.pcs[1]
+	mine, theirs := p0.active(), p1.active()
+	w.fill(mine, 95)
+	w.run(30 * time.Minute)
+	if p0.active() != mine || p1.active() != theirs {
+		w.find("the sign-ins moved: pc00 %q (was %s), pc01 %q (was %s)", p0.active(), mine, p1.active(), theirs)
+	}
+	if !p0.warned("every sign-in of it is held by another PC") {
+		w.find("pc00 was not told that the account below the threshold is held: %q", p0.warnings())
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 5. Claude open but idle keeps its sign-in for
+// days, even while another PC waits for one, and works when the user comes
+// back.
+func TestSimExclusiveIdleClaudeKeepsItsSignIn(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(2, 1))
+	w.setup()
+	p0, p1 := w.pcs[0], w.pcs[1]
+	held := p0.active()
+	if held == "" {
+		p0, p1 = p1, p0
+		held = p0.active()
+	}
+	w.run(3 * day)
+	if p0.active() != held || p1.active() != "" {
+		w.find("the sign-in moved although Claude stayed open on %s: %s %q, %s %q", p0.name(), p0.name(), p0.active(), p1.name(), p1.active())
+	}
+	if err := p0.work(1, 0); err != nil {
+		w.find("%s cannot work after three idle days: %v", p0.name(), err)
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 6. Claude is closed on the first PC: its
+// sign-in is given back after ten minutes and the waiting PC takes it.
+// Claude started on the first PC again gets the message, and gets another
+// sign-in once there is a free one.
+func TestSimExclusiveCloseReleaseRestart(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(3, 2))
+	w.setup()
+	p0, p1, p2 := w.pcs[0], w.pcs[1], w.pcs[2]
+	held := p0.active()
+	p0.closeClaude()
+	w.within("pc02 takes pc00's sign-in", 15*time.Minute, func() string {
+		if p2.active() != held {
+			return "pc02 is on " + fmt.Sprintf("%q", p2.active())
+		}
+		return ""
+	})
+	before := len(p0.warnings())
+	p0.startClaude()
+	if p0.active() != "" {
+		w.find("pc00 got %s although no sign-in is free", p0.active())
+	}
+	if ws := p0.warnings(); len(ws) == before || !strings.Contains(ws[len(ws)-1], "no sign-in is free") {
+		w.find("pc00 was not told that no sign-in is free: %q", ws)
+	}
+	other := p1.active()
+	p1.closeClaude()
+	w.within("pc00 takes pc01's sign-in", 15*time.Minute, func() string {
+		if p0.active() != other {
+			return "pc00 is on " + fmt.Sprintf("%q", p0.active())
+		}
+		return ""
+	})
+	p0.restartClaude() // Claude Code reads the credential that appeared after it started
+	if err := p0.work(1, 0); err != nil {
+		w.find("pc00 cannot work with the sign-in it got: %v", err)
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 7. A switch while Claude is open: the old
+// sign-in drains, so no other PC can take it, until the session that still
+// uses it has ended.
+func TestSimExclusiveSwitchDrains(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(2, 3))
+	w.setup()
+	p0, p1 := w.pcs[0], w.pcs[1]
+	old := p0.active()
+	w.fill(old, 95)
+	w.within("pc00 switches", 15*time.Minute, func() string {
+		if p0.active() == old {
+			return "pc00 is still on " + old
+		}
+		return ""
+	})
+	if got := w.claims(old); len(got) != 1 || got[0] != "pc00:draining" {
+		w.find("the old sign-in is %v on the share, want [pc00:draining]", got)
+	}
+	w.view(func(sw *sim.World) { sw.SetUsage(sw.Accounts[old], 10, sw.Accounts[old].Week) })
+	w.fill(p1.active(), 95) // pc01 would like the old sign-in now, but it drains
+	w.run(30 * time.Minute)
+	if p1.active() == old {
+		w.find("pc01 took %s while pc00's open session still uses it", old)
+	}
+	if err := p0.work(0, 0); err != nil { // the open window goes on with the old sign-in
+		w.find("pc00's open window cannot work while its sign-in drains: %v", err)
+	}
+	p0.restartClaude()
+	w.within("the old sign-in is given back after the session ended", 2*time.Minute, func() string {
+		for _, c := range w.claims(old) {
+			if strings.HasPrefix(c, "pc00:") {
+				return "pc00 still holds it: " + c
+			}
+		}
+		return ""
+	})
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 8. A PC that is silent keeps its sign-in:
+// asleep with Claude open, or switched off hard. Nobody takes it. -release
+// from another PC frees the sign-in of the switched-off PC, which empties
+// its credential file and says so when it comes back.
+func TestSimExclusiveSilentPC(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(3, 2))
+	w.setup()
+	p1, p2 := w.pcs[1], w.pcs[2]
+	held := p1.active()
+
+	p1.shutdown() // asleep: Claude stays open, the rotator does not run
+	w.run(day)
+	if p2.active() != "" {
+		w.find("pc02 took %s while pc01 was asleep with Claude open", p2.active())
+	}
+	p1.boot()
+	if err := p1.work(1, 0); err != nil {
+		w.find("pc01 cannot work after waking up: %v", err)
+	}
+	w.run(10 * time.Minute)
+	if p1.active() != held {
+		w.find("pc01 is on %q after waking up, want %s", p1.active(), held)
+	}
+
+	p1.powerOff() // switched off hard
+	w.run(time.Hour)
+	if p2.active() != "" {
+		w.find("pc02 took %s while pc01 was switched off", p2.active())
+	}
+	var out strings.Builder
+	p2.run.Lock()
+	err := runRelease(&out, p2.r, "pc01")
+	p2.run.Unlock()
+	if err != nil || !strings.Contains(out.String(), "released") || !strings.Contains(out.String(), "must not be running on pc01") {
+		w.find("-release pc01 from pc02: %v %q", err, out.String())
+	}
+	w.within("pc02 takes the released sign-in", 2*time.Minute, func() string {
+		if p2.active() != held {
+			return "pc02 is on " + fmt.Sprintf("%q", p2.active())
+		}
+		return ""
+	})
+	p1.boot()
+	if p1.active() != "" {
+		w.find("pc01 still has %s in its credential file after its sign-in was released", p1.active())
+	}
+	if !p1.warned("no longer holds") {
+		w.find("pc01 did not say that it no longer holds its sign-in: %q", p1.warnings())
+	}
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 10. Two PCs ask for the last free sign-in at
+// the same moment: exactly one gets it, the other is told.
+func TestSimExclusiveRaceForLastSignIn(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(3, 2))
+	w.setup()
+	p0, p1, p2 := w.pcs[0], w.pcs[1], w.pcs[2]
+	free := p1.active()
+	// pc02 waits with Claude open; close it, let pc01 give its sign-in
+	// back, then start Claude on pc01 and pc02 at once.
+	p2.closeClaude()
+	p1.closeClaude()
+	w.within("pc01 gives its sign-in back", 15*time.Minute, func() string {
+		if c := w.claims(free); len(c) > 0 {
+			return fmt.Sprint(c)
+		}
+		return ""
+	})
+	if p2.active() != "" {
+		w.find("pc02 took %s although Claude was closed", p2.active())
+	}
+	p1.openWindow()
+	p2.openWindow()
+	var wg sync.WaitGroup
+	for _, p := range []*simPC{p1, p2} {
+		wg.Add(1)
+		go func(p *simPC) { defer wg.Done(); p.tick() }(p)
+	}
+	wg.Wait()
+	w.checkExclusive()
+	got := 0
+	for _, p := range []*simPC{p1, p2} {
+		if p.active() == free {
+			got++
+		} else if !p.warned("no sign-in is free") {
+			w.find("%s did not get the sign-in and was not told", p.name())
+		}
+	}
+	if got != 1 {
+		w.find("%d PCs got the last free sign-in, want 1: %v", got, w.claims(free))
+	}
+	_ = p0
+	w.settle()
+}
+
+// Exclusive sign-ins, scenario 12. Two PCs upgrade from version 1 at
+// different times. Both had the same sign-in in their credential file, as
+// before this version. The first to upgrade keeps it; the second finds it
+// held, empties its file and says so, and takes the other sign-in.
+func TestSimExclusiveMigrationFromVersion1(t *testing.T) {
+	t.Parallel()
+	w := newSimWorld(t, simDefaults(2, 2))
+	w.setup()
+	p0, p1 := w.pcs[0], w.pcs[1]
+	for _, p := range w.pcs {
+		p.powerOff()
+	}
+	// Turn every pool into a version 1 pool, as the previous version left
+	// it, and give pc01 the same credential file as pc00.
+	toV1 := func(dir string) {
+		data, err := os.ReadFile(filepath.Join(dir, poolFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		m["version"] = 1
+		for _, c := range m["credentials"].([]any) {
+			e := c.(map[string]any)
+			for _, f := range []string{"id", "rev", "claim", "claimRev"} {
+				delete(e, f)
+			}
+		}
+		data, _ = json.Marshal(m)
+		os.WriteFile(filepath.Join(dir, poolFileV1), data, 0o600)
+		os.Remove(filepath.Join(dir, poolFileName))
+	}
+	for _, dir := range []string{w.share, p0.dir, p1.dir} {
+		toV1(dir)
+	}
+	cred, err := os.ReadFile(filepath.Join(p0.dir, activeFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(p1.dir, activeFileName), cred, 0o600)
+	shared := p0.active()
+
+	p0.boot()
+	p0.startClaude()
+	w.run(time.Hour) // pc01 is upgraded an hour later
+	if p0.active() != shared {
+		w.find("pc00 is on %q after upgrading, want %s", p0.active(), shared)
+	}
+	p1.boot()
+	if p1.active() == shared {
+		w.find("pc01 kept %s, which pc00 holds", shared)
+	}
+	if !p1.warned("pc00 holds it") {
+		w.find("pc01 did not say that its sign-in is held by pc00: %q", p1.warnings())
+	}
+	p1.startClaude()
+	if a := p1.active(); a == "" || a == shared {
+		w.find("pc01 is on %q after starting Claude, want the other sign-in", a)
+	}
+	for _, dir := range []string{w.share, p0.dir, p1.dir} {
+		if _, err := os.Stat(filepath.Join(dir, poolFileV1)); err != nil {
+			w.find("the version 1 pool in %s was removed: %v", dir, err)
+		}
+	}
+	if sp := w.sharePool(); sp == nil || len(sp.Credentials) != 2 {
+		w.find("the share has %v sign-ins after the migration, want 2", sp)
+	}
 	w.settle()
 }

@@ -26,6 +26,11 @@ type Config struct {
 	// for a tool that keeps copies of credentials on several machines.
 	StrictRefresh bool
 
+	// ReuseEndsSignIn ends a whole sign-in when a refresh token that was
+	// already exchanged is presented again, as OAuth services commonly do.
+	// It is what ended a sign-in on two PCs on 2026-12-15.
+	ReuseEndsSignIn bool
+
 	Force429     bool  // the usage endpoint answers 429 to everyone
 	RateMax      int   // more usage reads than this per account ...
 	RateWindowMs int64 // ... within this window answer 429 (0 = no limit)
@@ -37,7 +42,7 @@ func Defaults() Config {
 	return Config{
 		SnapshotTTLMs: 1 * min, AccessTTLMs: 8 * hour, SignInTTLMs: 30 * 24 * hour,
 		Remember429Ms: 1 * hour, CLIRunMs: 2000, SessionMs: 5 * hour, WeekMs: 7 * 24 * hour,
-		StrictRefresh: true,
+		StrictRefresh: true, ReuseEndsSignIn: true,
 	}
 }
 
@@ -52,8 +57,9 @@ type Session struct {
 	ID      int
 	Refresh string           // the refresh token that is valid now
 	Access  map[string]int64 // access token -> expiry, ms since epoch
-	Revoked bool             // ended by /logout
+	Revoked bool             // ended by /logout or by token reuse
 	Ends    int64            // the sign-in cannot be renewed after this
+	Spent   map[string]bool  // refresh tokens that were exchanged already
 }
 
 // Account is one account in one organization, with its own limits.
@@ -77,7 +83,10 @@ type World struct {
 	Config   Config
 	Accounts map[string]*Account // by Key
 	NextID   int
-	Now      func() int64 // ms since epoch, by the test's clock
+	// ReuseEnds lists the sign-ins that were ended because a replaced
+	// refresh token was used again: two parties held one sign-in.
+	ReuseEnds []string
+	Now       func() int64 // ms since epoch, by the test's clock
 }
 
 // Key names an account in an organization.
@@ -269,6 +278,32 @@ func (w *World) byRefresh(refresh string) (*Account, *Session) {
 	return nil, nil
 }
 
+func (w *World) bySpent(refresh string) (*Account, *Session) {
+	for _, a := range w.Accounts {
+		for _, s := range a.Sessions {
+			if s.Spent[refresh] {
+				return a, s
+			}
+		}
+	}
+	return nil, nil
+}
+
+// SignIn returns the id of the sign-in a credential belongs to, whether its
+// tokens are current or were replaced since, and 0 if it is unknown.
+func (w *World) SignIn(access, refresh string) int {
+	if _, s := w.byAccess(access); s != nil {
+		return s.ID
+	}
+	if _, s := w.byRefresh(refresh); s != nil {
+		return s.ID
+	}
+	if _, s := w.bySpent(refresh); s != nil {
+		return s.ID
+	}
+	return 0
+}
+
 // auth returns the account an access token belongs to, or Err401.
 func (w *World) auth(access string) (*Account, error) {
 	a, s := w.byAccess(access)
@@ -283,10 +318,21 @@ func (w *World) auth(access string) (*Account, error) {
 // expire, as they do in OAuth.
 func (w *World) Refresh(refresh string) (Credential, error) {
 	a, s := w.byRefresh(refresh)
-	if a == nil || s.Revoked || w.Now() >= s.Ends {
+	if a == nil {
+		if a, s := w.bySpent(refresh); a != nil && w.Config.ReuseEndsSignIn && !s.Revoked {
+			s.Revoked = true
+			w.ReuseEnds = append(w.ReuseEnds, fmt.Sprintf("%s (sign-in %d)", Key(a.Account, a.Org), s.ID))
+		}
+		return nil, Err400
+	}
+	if s.Revoked || w.Now() >= s.Ends {
 		return nil, Err400
 	}
 	if w.Config.StrictRefresh {
+		if s.Spent == nil {
+			s.Spent = map[string]bool{}
+		}
+		s.Spent[s.Refresh] = true
 		s.Refresh = token("rt")
 	}
 	a.Refreshes++

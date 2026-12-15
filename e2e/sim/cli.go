@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // This file simulates the parts of the `claude` CLI that claude-rotate
@@ -279,6 +280,98 @@ func CLIUsage(srv *Server, dir string) string {
 	put(top, "cachedUsageUtilization", snapshot{srv.Now(), believed, u.Session, u.Week})
 	writeJSON(filepath.Join(dir, stateFile), top)
 	return usageText(u.Session, u.Week)
+}
+
+// Window is an open Claude Code window. It reads the credential when it
+// is opened and keeps it in memory from then on: a credential file that
+// changes later is not noticed. It renews the sign-in with the refresh
+// token it holds, and writes the renewed credential to the file if the
+// file still belongs to the same account.
+type Window struct {
+	srv  *Server
+	dir  string
+	mu   sync.Mutex // guards cred, which the test's oracle reads
+	cred Credential
+}
+
+// OpenWindow starts Claude Code in dir. It fails if nobody is logged in.
+func OpenWindow(srv *Server, dir string) (*Window, error) {
+	w := StartWindow(srv, dir)
+	if w.Credential() == nil {
+		return nil, errors.New("not logged in")
+	}
+	return w, nil
+}
+
+// StartWindow starts Claude Code in dir, also when nobody is logged in. A
+// window without a credential shows "not logged in" and reads the
+// credential file again when it is used, so a credential that claude-rotate
+// writes a few seconds after the start is picked up. Whether the real
+// Claude Code does this is not verified; it matters only for those seconds.
+func StartWindow(srv *Server, dir string) *Window {
+	w := &Window{srv: srv, dir: dir}
+	w.load()
+	return w
+}
+
+// load reads the credential file if the window holds no credential yet.
+func (w *Window) load() Credential {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cred == nil {
+		if c, err := ReadCredential(w.dir); err == nil && str(c, "accessToken") != "" {
+			w.cred = c
+		}
+	}
+	return w.cred
+}
+
+// Credential returns what the window holds in memory, nil if nothing.
+func (w *Window) Credential() Credential {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cred
+}
+
+func (w *Window) set(c Credential) {
+	w.mu.Lock()
+	w.cred = c
+	w.mu.Unlock()
+}
+
+// Login is /login typed into this window: the window uses the new sign-in.
+func (w *Window) Login(key string) error {
+	if err := CLILogin(w.srv, w.dir, key); err != nil {
+		return err
+	}
+	c, err := ReadCredential(w.dir)
+	w.set(c)
+	return err
+}
+
+// Logout is /logout typed into this window: the sign-in the file holds ends
+// and the window holds nothing any more.
+func (w *Window) Logout() error {
+	err := CLILogout(w.srv, w.dir)
+	w.set(nil)
+	return err
+}
+
+// Work consumes usage with the sign-in the window holds.
+func (w *Window) Work(session, week int) error {
+	c := w.load()
+	if c == nil {
+		return errors.New("not logged in")
+	}
+	if num(c, "expiresAt") <= w.srv.Now() {
+		fresh, err := renew(w.srv, w.dir, c)
+		if err != nil {
+			return fmt.Errorf("not signed in: %w", err)
+		}
+		w.set(fresh)
+		c = fresh
+	}
+	return w.srv.Update(func(sw *World) error { return sw.Consume(str(c, "accessToken"), session, week) })
 }
 
 // CLIWork is an interactive Claude Code session doing work in dir: it uses

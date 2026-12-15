@@ -23,31 +23,38 @@ func accessToken(t *testing.T, raw json.RawMessage) string {
 	return m.AccessToken
 }
 
+// copyOf is revision rev of sign-in "id-<uuid>" holding copy v of its credential.
+func copyOf(uuid string, v, rev int) *Entry {
+	return &Entry{ID: "id-" + uuid, Rev: rev, AccountUUID: uuid, OAuth: oauthV(uuid, v)}
+}
+
 func TestMergePools(t *testing.T) {
 	inv := t0.Add(time.Hour)
+	with := func(e *Entry, f func(e *Entry)) *Entry { f(e); return e }
 	dst := &Pool{Credentials: []*Entry{
-		{AccountUUID: "A", OAuth: oauthV("A", 1), Usage: storedAt(10, 10, t0)},
-		{AccountUUID: "B", OAuth: oauthV("B", 5), Usage: storedAt(50, 50, t0.Add(time.Hour))},
-		{AccountUUID: "C", OAuth: oauthV("C", 1), Invalid: true, InvalidReason: "revoked", InvalidAt: &inv},
-		{AccountUUID: "D", OAuth: oauthV("D", 1)},
+		with(copyOf("A", 1, 1), func(e *Entry) { e.Usage = storedAt(10, 10, t0) }),
+		with(copyOf("B", 5, 5), func(e *Entry) { e.Usage = storedAt(50, 50, t0.Add(time.Hour)) }),
+		with(copyOf("C", 1, 1), func(e *Entry) { e.Invalid, e.InvalidReason, e.InvalidAt = true, "revoked", &inv }),
+		copyOf("D", 1, 1),
 	}}
 	src := &Pool{Credentials: []*Entry{
-		{AccountUUID: "A", OAuth: oauthV("A", 2), Usage: storedAt(20, 20, t0.Add(time.Minute))}, // newer copy, newer usage
-		{AccountUUID: "B", OAuth: oauthV("B", 4), Usage: storedAt(1, 1, t0)},                    // older copy, older usage
-		{AccountUUID: "C", OAuth: oauthV("C", 2)},                                               // fresh login elsewhere
-		{AccountUUID: "D", OAuth: oauthV("D", 1), Invalid: true, InvalidReason: "revoked", InvalidAt: &inv},
-		{AccountUUID: "E", OAuth: oauthV("E", 1)},
-		{AccountUUID: "", OAuth: oauthV("", 1)},
+		with(copyOf("A", 2, 2), func(e *Entry) { e.Usage = storedAt(20, 20, t0.Add(time.Minute)) }), // newer revision, newer usage
+		with(copyOf("B", 9, 4), func(e *Entry) { e.Usage = storedAt(1, 1, t0) }),                    // older revision, however new its expiry
+		copyOf("C", 2, 2), // renewed by its holder
+		with(copyOf("D", 1, 1), func(e *Entry) { e.Invalid, e.InvalidReason, e.InvalidAt = true, "revoked", &inv }),
+		copyOf("E", 1, 1),
+		{AccountUUID: "F", OAuth: oauthV("F", 1)}, // no id: not a sign-in of version 2
+		{ID: "id-", OAuth: oauthV("", 1)},
 	}}
 	added := mergePools(dst, src)
-	if len(added) != 1 || added[0] != k("E") || len(dst.Credentials) != 5 {
+	if len(added) != 1 || added[0].ID != "id-E" || len(dst.Credentials) != 5 {
 		t.Fatalf("added = %v, total = %d", added, len(dst.Credentials))
 	}
 	a, b, c, d := dst.Credentials[0], dst.Credentials[1], dst.Credentials[2], dst.Credentials[3]
-	if accessToken(t, a.OAuth) != "at-A-2" || a.Usage.SessionPct != 20 {
+	if accessToken(t, a.OAuth) != "at-A-2" || a.Rev != 2 || a.Usage.SessionPct != 20 {
 		t.Errorf("A: newer copy and usage should win: %s %+v", a.OAuth, a.Usage)
 	}
-	if accessToken(t, b.OAuth) != "at-B-5" || b.Usage.SessionPct != 50 {
+	if accessToken(t, b.OAuth) != "at-B-5" || b.Rev != 5 || b.Usage.SessionPct != 50 {
 		t.Errorf("B: older copy and usage should lose: %s %+v", b.OAuth, b.Usage)
 	}
 	if c.Invalid || accessToken(t, c.OAuth) != "at-C-2" {
@@ -63,17 +70,50 @@ func TestMergePools(t *testing.T) {
 	src.Credentials = src.Credentials[:5]
 	mergePools(src, dst)
 	for _, e := range dst.Credentials {
-		o := src.Credentials[src.find(e.key())]
-		if accessToken(t, o.OAuth) != accessToken(t, e.OAuth) || o.Invalid != e.Invalid {
+		o := src.byID(e.ID)
+		if accessToken(t, o.OAuth) != accessToken(t, e.OAuth) || o.Rev != e.Rev || o.Invalid != e.Invalid {
 			t.Errorf("%s: sides differ after merging both ways", e.AccountUUID)
 		}
 	}
 }
 
+// Claims are merged by their own revision, independently of the tokens: a
+// release (no claim, higher revision) beats the claim it ended.
+func TestMergePoolsClaims(t *testing.T) {
+	held := claimed(copyOf("A", 1, 1), "pc1", claimActive) // claimRev 1
+	released := copyOf("A", 1, 1)                          // released by -release: claimRev 2, no claim
+	released.ClaimRev = 2
+	renewed := claimed(copyOf("A", 2, 2), "pc1", claimActive) // the holder renewed, before the release reached it
+	for _, order := range [][2]*Entry{{held, released}, {released, held}} {
+		dst := &Pool{Credentials: []*Entry{cloneEntry(order[0])}}
+		mergePools(dst, &Pool{Credentials: []*Entry{cloneEntry(order[1])}})
+		if e := dst.Credentials[0]; e.Claim != nil || e.ClaimRev != 2 {
+			t.Errorf("the release lost: %+v", e.Claim)
+		}
+	}
+	dst := &Pool{Credentials: []*Entry{cloneEntry(released)}}
+	mergePools(dst, &Pool{Credentials: []*Entry{renewed}})
+	if e := dst.Credentials[0]; e.Claim != nil || e.Rev != 2 || accessToken(t, e.OAuth) != "at-A-2" {
+		t.Errorf("tokens and claim should be merged on their own: rev %d, claim %+v", e.Rev, e.Claim)
+	}
+	// Different claims with the same revision, which no transaction makes:
+	// both sides still end up with the same one.
+	x, y := claimed(copyOf("B", 1, 1), "pc1", claimActive), claimed(copyOf("B", 1, 1), "pc2", claimActive)
+	p1, p2 := &Pool{Credentials: []*Entry{cloneEntry(x)}}, &Pool{Credentials: []*Entry{cloneEntry(y)}}
+	mergePools(p1, p2)
+	mergePools(p2, p1)
+	if p1.Credentials[0].Claim.PC != p2.Credentials[0].Claim.PC {
+		t.Error("tied claims did not converge")
+	}
+}
+
 func TestMergeLaterSuccessfulMeasurementBeatsInvalidVerdict(t *testing.T) {
 	inv := t0
-	dst := &Pool{Credentials: []*Entry{{AccountUUID: "A", OAuth: oauth("A"), Usage: storedAt(1, 1, t0.Add(time.Minute))}}}
-	src := &Pool{Credentials: []*Entry{{AccountUUID: "A", OAuth: oauth("A"), Invalid: true, InvalidAt: &inv}}}
+	ok, bad := signIn("A"), signIn("A")
+	ok.checked(t0.Add(time.Minute))
+	bad.Invalid, bad.InvalidAt = true, &inv
+	dst := &Pool{Credentials: []*Entry{ok}}
+	src := &Pool{Credentials: []*Entry{bad}}
 	mergePools(dst, src)
 	if dst.Credentials[0].Invalid {
 		t.Fatal("a measurement after the verdict should keep the credential valid")
@@ -81,6 +121,22 @@ func TestMergeLaterSuccessfulMeasurementBeatsInvalidVerdict(t *testing.T) {
 	mergePools(src, dst)
 	if src.Credentials[0].Invalid {
 		t.Fatal("and should clear the verdict on the other side")
+	}
+}
+
+// The account's usage figure belongs to every sign-in of the account, so a
+// newer figure, measured with another sign-in, does not undo the verdict
+// on this one.
+func TestMergeAccountUsageDoesNotBeatInvalidVerdict(t *testing.T) {
+	inv := t0
+	ok, bad := signIn("A"), signIn("A")
+	ok.checked(t0.Add(-time.Hour))
+	ok.Usage = storedAt(1, 1, t0.Add(time.Minute))
+	bad.Invalid, bad.InvalidAt = true, &inv
+	dst := &Pool{Credentials: []*Entry{ok}}
+	mergePools(dst, &Pool{Credentials: []*Entry{bad}})
+	if !dst.Credentials[0].Invalid {
+		t.Fatal("a usage figure of the account should not clear the verdict on the sign-in")
 	}
 }
 
@@ -146,7 +202,10 @@ func TestShareInitCreatesFileAndSecondMachinePullsIt(t *testing.T) {
 	}
 }
 
-func TestShareUnreachableOrCorruptWorksStandalone(t *testing.T) {
+// A share that cannot be used leaves claims as they are: the PC keeps its
+// sign-in and goes on measuring, but does not rotate, because taking
+// another sign-in needs the share's confirmation.
+func TestShareUnreachableOrCorruptKeepsClaims(t *testing.T) {
 	corrupt := filepath.Join(t.TempDir(), "pool.json")
 	os.WriteFile(corrupt, []byte("{not json"), 0o600)
 	for name, path := range map[string]string{
@@ -157,11 +216,15 @@ func TestShareUnreachableOrCorruptWorksStandalone(t *testing.T) {
 			f := newFixture(t, []string{"A", "B"}, nil)
 			f.real["A"], f.real["B"] = pct(95, 0), pct(1, 1)
 			withShare(f, path, true)
-			if err := f.r.cycle(context.Background()); err != nil {
-				t.Fatal(err)
+			if err := f.r.cycle(context.Background()); err == nil {
+				t.Fatal("want an error: no rotation while the share is away")
 			}
-			if got := activeUUID(t, f.dir); got != "B" {
-				t.Fatalf("active = %s, want B: rotation must still work", got)
+			if got := activeUUID(t, f.dir); got != "A" {
+				t.Fatalf("active = %s, want A", got)
+			}
+			p, _ := loadPool(f.dir)
+			if a, b := p.byID("id-A"), p.byID("id-B"); !a.heldBy(testPC) || b.Claim != nil || a.Usage == nil || a.Usage.SessionPct != 95 {
+				t.Fatalf("claims or figures changed: A %+v %+v, B %+v", a.Claim, a.Usage, b.Claim)
 			}
 		})
 	}
@@ -170,9 +233,12 @@ func TestShareUnreachableOrCorruptWorksStandalone(t *testing.T) {
 	}
 }
 
-func TestShareNewerCopyOfActiveAccountReachesCredentialFile(t *testing.T) {
+// Only the holder changes a sign-in's tokens: whatever copy the share has,
+// the credential file of the PC that holds the sign-in is never replaced by
+// it, and the holder's copy becomes the newest one.
+func TestShareCopyNeverReplacesTheHoldersCredentialFile(t *testing.T) {
 	shareDir := t.TempDir()
-	if err := savePool(shareDir, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauthV("A", 7)}}}); err != nil {
+	if err := savePool(shareDir, &Pool{Credentials: []*Entry{claimed(copyOf("A", 7, 7), testPC, claimActive)}}); err != nil {
 		t.Fatal(err)
 	}
 	f := newFixture(t, []string{"A"}, nil)
@@ -185,20 +251,18 @@ func TestShareNewerCopyOfActiveAccountReachesCredentialFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := accessToken(t, raw); got != "at-A-7" {
-		t.Fatalf("active access token = %s, want the newer copy at-A-7", got)
+	if got := accessToken(t, raw); got != "at-A-1" {
+		t.Fatalf("active access token = %s, want this PC's own copy at-A-1", got)
 	}
-	data, _ := os.ReadFile(filepath.Join(f.dir, activeFileName))
-	var top map[string]json.RawMessage
-	json.Unmarshal(data, &top)
-	if string(top["otherKey"]) != `{"keep":true}` {
-		t.Fatal("other keys of the credential file were lost")
+	remote, _ := loadPool(shareDir)
+	if e := remote.byID("id-A"); accessToken(t, e.OAuth) != "at-A-1" || e.Rev != 8 {
+		t.Fatalf("share holds %s at revision %d, want at-A-1 at 8", accessToken(t, e.OAuth), e.Rev)
 	}
 }
 
 func TestShareOlderCopyDoesNotReplaceLocalOne(t *testing.T) {
 	shareDir := t.TempDir()
-	savePool(shareDir, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauthV("A", 3)}}})
+	savePool(shareDir, &Pool{Credentials: []*Entry{claimed(copyOf("A", 3, 1), testPC, claimActive)}})
 	f := newFixture(t, []string{"A"}, nil)
 	f.real["A"] = pct(1, 1)
 	if err := writeActive(f.dir, oauthV("A", 9)); err != nil { // Claude Code refreshed locally
@@ -215,6 +279,12 @@ func TestShareOlderCopyDoesNotReplaceLocalOne(t *testing.T) {
 	remote, _ := loadPool(shareDir)
 	if got := accessToken(t, remote.Credentials[0].OAuth); got != "at-A-9" {
 		t.Fatalf("share holds %s, want the newer local copy at-A-9", got)
+	}
+	data, _ := os.ReadFile(filepath.Join(f.dir, activeFileName))
+	var top map[string]json.RawMessage
+	json.Unmarshal(data, &top)
+	if string(top["otherKey"]) != `{"keep":true}` {
+		t.Fatal("other keys of the credential file were lost")
 	}
 }
 
@@ -257,7 +327,9 @@ func TestShareHangingOperationTimesOutAndDoesNotPileUp(t *testing.T) {
 }
 
 func invalidSince(uuid string, at time.Time) *Entry {
-	return &Entry{AccountUUID: uuid, OAuth: oauth(uuid), Invalid: true, InvalidReason: "revoked", InvalidAt: &at}
+	e := signIn(uuid)
+	e.Invalid, e.InvalidReason, e.InvalidAt = true, "revoked", &at
+	return e
 }
 
 func TestPurgeInvalidOlderThan60Days(t *testing.T) {
@@ -295,7 +367,7 @@ func TestCyclePurgesLocallyWithoutShare(t *testing.T) {
 func TestPurgeReachesShareAndIsNotBroughtBackByLaggingMachine(t *testing.T) {
 	old := t0.Add(-61 * 24 * time.Hour)
 	shareDir := t.TempDir()
-	savePool(shareDir, &Pool{Version: 1, Credentials: []*Entry{invalidSince("old", old)}})
+	savePool(shareDir, &Pool{Credentials: []*Entry{invalidSince("old", old)}})
 
 	pc1 := newFixture(t, []string{"A"}, nil)
 	pc1.real["A"] = pct(1, 1)
@@ -383,12 +455,12 @@ func TestShareStaleLockOfCrashedMachineIsBroken(t *testing.T) {
 
 func TestShareWriteRefusedWithoutLock(t *testing.T) {
 	dir := t.TempDir()
-	savePool(dir, &Pool{Version: 1})
+	savePool(dir, &Pool{})
 	before, _ := os.ReadFile(filepath.Join(dir, poolFileName))
 	s := newShare(dir, false, time.Second)
 	other, _ := newShare(dir, false, time.Second).lock() // someone else holds it
 	_ = other
-	if err := s.write(&Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauth("A")}}}, "expired-token"); err == nil {
+	if err := s.write(&Pool{Credentials: []*Entry{signIn("A")}}, "expired-token"); err == nil {
 		t.Fatal("write without holding the lock must fail")
 	}
 	after, _ := os.ReadFile(filepath.Join(dir, poolFileName))
@@ -400,9 +472,12 @@ func TestShareWriteRefusedWithoutLock(t *testing.T) {
 	}
 }
 
-func TestShareHeldLockSkipsPushButLocalStillWorks(t *testing.T) {
+// While another machine holds the share lock, nothing is pushed and no
+// claim changes, so this machine stays on its sign-in; reading the share
+// and measuring still work.
+func TestShareHeldLockSkipsPushAndClaims(t *testing.T) {
 	shareDir := t.TempDir()
-	savePool(shareDir, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "Z", OAuth: oauth("Z")}}})
+	savePool(shareDir, &Pool{Credentials: []*Entry{signIn("Z")}})
 	before, _ := os.ReadFile(filepath.Join(shareDir, poolFileName))
 	if _, err := newShare(shareDir, false, time.Second).lock(); err != nil { // another machine is writing
 		t.Fatal(err)
@@ -411,11 +486,11 @@ func TestShareHeldLockSkipsPushButLocalStillWorks(t *testing.T) {
 	f.real["A"], f.real["B"] = pct(95, 0), pct(1, 1)
 	withShare(f, shareDir, false)
 	f.r.share.lockWait = 100 * time.Millisecond
-	if err := f.r.cycle(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := f.r.cycle(context.Background()); err == nil {
+		t.Fatal("want an error: no rotation without the lock")
 	}
-	if got := activeUUID(t, f.dir); got != "B" {
-		t.Fatalf("active = %s, want B: rotation must not depend on the share lock", got)
+	if got := activeUUID(t, f.dir); got != "A" {
+		t.Fatalf("active = %s, want A", got)
 	}
 	if local, _ := loadPool(f.dir); local.find(k("Z")) < 0 {
 		t.Fatal("reading from the share should work while it is locked")
@@ -441,14 +516,14 @@ func TestShareConcurrentMachinesLoseNothing(t *testing.T) {
 		}
 		defer os.RemoveAll(shareDir)
 	}
-	savePool(shareDir, &Pool{Version: 1})
+	savePool(shareDir, &Pool{})
 	const machines = 12
 	var wg sync.WaitGroup
 	for i := 0; i < machines; i++ {
 		id := fmt.Sprintf("pc%02d", i)
 		r := &rotator{now: func() time.Time { return t0 }, logf: func(string, ...any) {}, share: newShare(shareDir, false, 5*time.Second)}
 		r.share.lockWait = 30 * time.Second
-		local := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: id, OAuth: oauth(id)}}}
+		local := &Pool{Credentials: []*Entry{signIn(id)}}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -468,8 +543,9 @@ func TestShareConcurrentMachinesLoseNothing(t *testing.T) {
 	}
 }
 
-// One account in two organizations is two credentials with separate limits:
-// neither may replace the other, however new it is.
+// One account in two organizations is two accounts with separate limits:
+// neither's sign-in may replace the other's, however new it is, and their
+// figures stay apart.
 func TestSameAccountInTwoOrganizationsStaysSeparate(t *testing.T) {
 	inOrg := func(org string, v int) (json.RawMessage, oauthMeta) {
 		raw := json.RawMessage(strings.Replace(string(oauthV("A", v)), `"organizationUuid":"org"`, `"organizationUuid":"`+org+`"`, 1))
@@ -482,38 +558,30 @@ func TestSameAccountInTwoOrganizationsStaysSeparate(t *testing.T) {
 	raw1, m1 := inOrg("org1", 1)
 	raw2, m2 := inOrg("org2", 9)
 
-	p := &Pool{Version: 1}
-	if !p.upsert(raw1, m1, t0) || !p.upsert(raw2, m2, t0) || len(p.Credentials) != 2 {
-		t.Fatalf("upsert must keep both organizations, pool has %d", len(p.Credentials))
+	p := &Pool{}
+	p.Credentials = append(p.Credentials, p.newSignIn(raw1, m1, t0))
+	p.Credentials = append(p.Credentials, p.newSignIn(raw2, m2, t0))
+	if flagged := p.checkEntries(t0); len(flagged) != 0 || len(p.accounts()) != 2 {
+		t.Fatalf("flagged %d valid entries; %d accounts", len(flagged), len(p.accounts()))
 	}
-	if flagged := p.checkEntries(t0); len(flagged) != 0 {
-		t.Fatalf("flagged %d valid entries", len(flagged))
-	}
-
-	dst := &Pool{Version: 1}
-	dst.upsert(raw1, m1, t0)
-	src := &Pool{Version: 1}
-	src.upsert(raw2, m2, t0)
-	added := mergePools(dst, src)
-	if len(added) != 1 || added[0] != m2.key() || len(dst.Credentials) != 2 {
-		t.Fatalf("added = %v, total = %d", added, len(dst.Credentials))
-	}
-	if got := accessToken(t, dst.Credentials[dst.find(m1.key())].OAuth); got != "at-A-1" {
-		t.Fatalf("org1 credential was replaced by %s", got)
+	p.setUsage(m2.key(), Usage{SessionPct: 95, MeasuredAt: t0})
+	if p.accountUsage(m1.key()) != nil {
+		t.Fatal("org2's figure was given to org1")
 	}
 
-	// capture must not hand org2's newer copy to a machine logged in to org1.
+	// The fast check must not hand org2's newer copy to a machine logged
+	// in to org1.
 	f := newFixture(t, []string{"B"}, nil)
+	f.release(t)
 	if err := writeActive(f.dir, raw1); err != nil {
 		t.Fatal(err)
 	}
-	if err := savePool(f.dir, dst); err != nil {
+	p.Credentials[0] = claimed(p.Credentials[0], testPC, claimActive)
+	if err := savePool(f.dir, p); err != nil {
 		t.Fatal(err)
 	}
-	pool, _ := loadPool(f.dir)
-	got, err := f.r.capture(pool)
-	if err != nil || got != m1.key() {
-		t.Fatalf("capture = %v, %v", got, err)
+	if err := f.r.watch(); err != nil {
+		t.Fatal(err)
 	}
 	if _, meta, _ := readActive(f.dir); meta.OrganizationUUID != "org1" || meta.AccessToken != "at-A-1" {
 		t.Fatalf("active credential changed to %s / %s", meta.OrganizationUUID, meta.AccessToken)
@@ -523,39 +591,261 @@ func TestSameAccountInTwoOrganizationsStaysSeparate(t *testing.T) {
 // Names learned on one machine reach the others, and a machine that has
 // none does not wipe them.
 func TestMergePoolsPassesNamesOn(t *testing.T) {
-	named := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauth("A"), EmailAddress: "a@example.com", OrganizationName: "Example GmbH"}}}
-	plain := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauthV("A", 2)}}}
+	n := signIn("A")
+	n.EmailAddress, n.OrganizationName = "a@example.com", "Example GmbH"
+	named := &Pool{Credentials: []*Entry{n}}
+	plain := &Pool{Credentials: []*Entry{copyOf("A", 2, 2)}}
 	mergePools(plain, named)
 	if e := plain.Credentials[0]; e.EmailAddress != "a@example.com" || e.OrganizationName != "Example GmbH" {
 		t.Fatalf("names not received: %+v", e)
 	}
-	mergePools(named, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: oauthV("A", 3)}}})
+	mergePools(named, &Pool{Credentials: []*Entry{copyOf("A", 3, 3)}})
 	if e := named.Credentials[0]; e.EmailAddress != "a@example.com" || e.OrganizationName != "Example GmbH" {
 		t.Fatalf("names lost to a newer copy without them: %+v", e)
 	}
 }
 
-// A later /login replaces an earlier sign-in of the same account, however
-// often the earlier one was renewed since. Found by the simulation: a PC
-// that still held the old sign-in renewed it, its later access token expiry
-// won, and the fresh /login was dropped everywhere.
+// Two PCs that migrated a version 1 pool on their own can hold different
+// copies of one account at the same revision. Then, as in version 1, a
+// later /login replaces an earlier sign-in, however often the earlier one
+// was renewed since: the end date of a sign-in is fixed when it is made.
 func TestMergePoolsNewLoginBeatsRenewedOldSignIn(t *testing.T) {
 	signIn := func(end, expires int64) json.RawMessage {
 		return json.RawMessage(fmt.Sprintf(`{"accessToken":"at-%d-%d","refreshToken":"rt-%d-%d","expiresAt":%d,"refreshTokenExpiresAt":%d,"accountUuid":"A","organizationUuid":"org"}`,
 			end, expires, end, expires, expires, end))
 	}
 	oldRenewed, newLogin := signIn(1000, 500), signIn(2000, 400)
+	entry := func(raw json.RawMessage) *Entry { return &Entry{ID: "a", Rev: 1, AccountUUID: "A", OAuth: raw} }
 	for _, order := range [][2]json.RawMessage{{oldRenewed, newLogin}, {newLogin, oldRenewed}} {
-		dst := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: order[0]}}}
-		mergePools(dst, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: order[1]}}})
+		dst := &Pool{Credentials: []*Entry{entry(order[0])}}
+		mergePools(dst, &Pool{Credentials: []*Entry{entry(order[1])}})
 		if !bytes.Equal(dst.Credentials[0].OAuth, newLogin) {
 			t.Errorf("kept %s, want the new login", dst.Credentials[0].OAuth)
 		}
 	}
 	// Within one sign-in the later renewal wins.
-	dst := &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: signIn(1000, 500)}}}
-	mergePools(dst, &Pool{Version: 1, Credentials: []*Entry{{AccountUUID: "A", OAuth: signIn(1000, 600)}}})
+	dst := &Pool{Credentials: []*Entry{entry(signIn(1000, 500))}}
+	mergePools(dst, &Pool{Credentials: []*Entry{entry(signIn(1000, 600))}})
 	if !bytes.Equal(dst.Credentials[0].OAuth, signIn(1000, 600)) {
 		t.Errorf("kept %s, want the later renewal", dst.Credentials[0].OAuth)
+	}
+}
+
+// claimer is a rotator on PC pc with its own config directory, using the
+// share in shareDir.
+func claimer(t *testing.T, pc, shareDir string) *rotator {
+	r := &rotator{dir: t.TempDir(), now: func() time.Time { return t0 }, logf: func(string, ...any) {},
+		pcID: pc, pcName: pc, share: newShare(shareDir, false, 5*time.Second)}
+	r.share.lockWait = 30 * time.Second
+	r.share.lockRetry = time.Millisecond
+	return r
+}
+
+// Two PCs ask for the last free sign-in at the same moment: the claim is a
+// transaction under the share lock, so exactly one gets it and the other is
+// told who holds it.
+func TestClaimTwoTakersRaceForLastFreeSignIn(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		shareDir := t.TempDir()
+		savePool(shareDir, &Pool{Credentials: []*Entry{signIn("A")}})
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		rs := []*rotator{claimer(t, "pc-1", shareDir), claimer(t, "pc-2", shareDir)}
+		for i, r := range rs {
+			local := &Pool{Credentials: []*Entry{signIn("A")}}
+			wg.Add(1)
+			go func(i int, r *rotator) {
+				defer wg.Done()
+				errs[i] = r.setClaim(local, "id-A", claimActive)
+			}(i, r)
+		}
+		wg.Wait()
+		remote, _ := loadPool(shareDir)
+		e := remote.byID("id-A")
+		won := 0
+		for i, err := range errs {
+			var held *heldError
+			switch {
+			case err == nil:
+				won++
+				if e.Claim == nil || e.Claim.PC != rs[i].pcID {
+					t.Fatalf("round %d: %s won, but the share says %+v", round, rs[i].pcID, e.Claim)
+				}
+			case errors.As(err, &held):
+			default:
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}
+		if won != 1 || e.ClaimRev != 1 {
+			t.Fatalf("round %d: %d PCs got the sign-in (claim revision %d), want exactly 1", round, won, e.ClaimRev)
+		}
+	}
+}
+
+// A claim is only changed with the share's confirmation: with the share
+// away, nothing changes, here or there.
+func TestClaimWithShareAwayChangesNothing(t *testing.T) {
+	r := claimer(t, "pc-1", filepath.Join(t.TempDir(), "gone"))
+	r.share.lockWait = 0
+	local := &Pool{Credentials: []*Entry{signIn("A")}}
+	if err := r.setClaim(local, "id-A", claimActive); !errors.Is(err, errShareAway) {
+		t.Fatalf("got %v, want errShareAway", err)
+	}
+	if e := local.byID("id-A"); e.Claim != nil || e.ClaimRev != 0 {
+		t.Fatalf("the local pool changed: %+v", e)
+	}
+}
+
+// Taking, changing and releasing a claim each raise the claim revision, so
+// the latest change wins everywhere; a sign-in another PC holds or one that
+// is invalid cannot be taken.
+func TestSetClaim(t *testing.T) {
+	shareDir := t.TempDir()
+	b := claimed(signIn("B"), "pc-2", claimActive)
+	bad := signIn("C")
+	bad.markInvalid("dead", t0)
+	savePool(shareDir, &Pool{Credentials: []*Entry{signIn("A"), b, bad}})
+	r := claimer(t, "pc-1", shareDir)
+	p := &Pool{}
+	if err := r.setClaim(p, "id-A", claimActive); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.setClaim(p, "id-A", claimDraining); err != nil {
+		t.Fatal(err)
+	}
+	if e := p.byID("id-A"); e.Claim.State != claimDraining || e.ClaimRev != 2 || !e.Claim.Since.Equal(t0) {
+		t.Fatalf("after drain: %+v rev %d", e.Claim, e.ClaimRev)
+	}
+	if err := r.setClaim(p, "id-A", ""); err != nil {
+		t.Fatal(err)
+	}
+	remote, _ := loadPool(shareDir)
+	if e := remote.byID("id-A"); e.Claim != nil || e.ClaimRev != 3 {
+		t.Fatalf("after release the share has %+v rev %d", e.Claim, e.ClaimRev)
+	}
+	var held *heldError
+	if err := r.setClaim(p, "id-B", claimActive); !errors.As(err, &held) || held.claim.Name != "pc-2" {
+		t.Fatalf("taking a held sign-in: %v", err)
+	}
+	if err := r.setClaim(p, "id-C", claimActive); err == nil {
+		t.Fatal("an invalid sign-in was taken")
+	}
+	if err := r.setClaim(p, "id-X", claimActive); !errors.Is(err, errGone) {
+		t.Fatalf("an unknown sign-in: %v", err)
+	}
+}
+
+// -release removes claims on the share by PC name, by the start of a
+// sign-in id or by the start of an account label, from any PC. It does not
+// touch the PC's own pool; the PCs learn it from the share.
+func TestReleaseMatching(t *testing.T) {
+	shareDir := t.TempDir()
+	a := claimed(signIn("A"), "alpha", claimActive)
+	a.ID = "a1b2c3d4e5f6"
+	b := claimed(signIn("Bee"), "beta", claimDraining)
+	c := claimed(signIn("C"), "gamma", claimActive)
+	savePool(shareDir, &Pool{Credentials: []*Entry{a, b, signIn("D"), c}})
+	r := claimer(t, "pc-1", shareDir)
+	for _, target := range []string{"alpha", "id-B", "C/"} {
+		released, err := releaseMatching(r, target)
+		if err != nil || len(released) != 1 {
+			t.Fatalf("release %q: %v %v", target, released, err)
+		}
+	}
+	if _, err := releaseMatching(r, "nobody"); err == nil {
+		t.Fatal("a release that matches nothing should fail")
+	}
+	if _, err := releaseMatching(r, "a1b"); err == nil {
+		t.Fatal("an id prefix shorter than 4 characters should not match")
+	}
+	remote, _ := loadPool(shareDir)
+	for _, e := range remote.Credentials {
+		if e.Claim != nil || (e.ID != "id-D" && e.ClaimRev != 2) {
+			t.Fatalf("%s: claim %+v rev %d", e.ID, e.Claim, e.ClaimRev)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, poolFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the PC's own pool was written")
+	}
+}
+
+// Without a share, -release edits the local pool.
+func TestReleaseMatchingWithoutShare(t *testing.T) {
+	r := claimer(t, "pc-1", "")
+	r.share = nil
+	savePool(r.dir, &Pool{Credentials: []*Entry{claimed(signIn("A"), "pc-1", claimActive)}})
+	if _, err := releaseMatching(r, "pc-1"); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := loadPool(r.dir)
+	if p.Credentials[0].Claim != nil {
+		t.Fatal("the claim is still there")
+	}
+}
+
+// The share may be given as a folder or as a file; the version 2 file sits
+// next to the version 1 file either way.
+func TestShareFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct{ path, v2, v1 string }{
+		{dir, filepath.Join(dir, poolFileName), filepath.Join(dir, poolFileV1)},
+		{"/s/pool.json", "/s/pool.v2.json", "/s/pool.json"},
+		{"/s/pool.v2.json", "/s/pool.v2.json", "/s/pool.json"},
+		{"/s/pool", "/s/pool.v2", "/s/pool"},
+	} {
+		v2, v1 := newShare(c.path, false, time.Second).files()
+		if v2 != c.v2 || v1 != c.v1 {
+			t.Errorf("%s: got %s, %s; want %s, %s", c.path, v2, v1, c.v2, c.v1)
+		}
+	}
+}
+
+// A share that has only the version 1 file gets a version 2 file at the
+// first sync; the version 1 file stays as it was, for PCs not yet upgraded.
+func TestShareVersion1IsMigrated(t *testing.T) {
+	shareDir := t.TempDir()
+	v1 := []byte(`{"version":1,"credentials":[{"accountUuid":"A","organizationUuid":"org","claudeAiOauth":` + string(oauth("A")) + `}]}`)
+	if err := os.WriteFile(filepath.Join(shareDir, poolFileV1), v1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := claimer(t, "pc-1", shareDir)
+	local := &Pool{}
+	r.syncShare(local)
+	remote, err := loadPool(shareDir)
+	if err != nil || len(remote.Credentials) != 1 || remote.Credentials[0].ID != migratedID(k("A")) {
+		t.Fatalf("share version 2: %+v %v", remote, err)
+	}
+	if local.byID(migratedID(k("A"))) == nil {
+		t.Fatal("the PC did not receive the migrated sign-in")
+	}
+	if data, _ := os.ReadFile(filepath.Join(shareDir, poolFileV1)); !bytes.Equal(data, v1) {
+		t.Fatal("the version 1 file was changed")
+	}
+}
+
+// -status lists every sign-in with its account, holder, state and usage,
+// from the share when there is one; -release says what it released and
+// warns that Claude must not run on the PC it was taken from.
+func TestStatusAndReleaseCommands(t *testing.T) {
+	shareDir := t.TempDir()
+	a := claimed(signIn("A"), "alpha", claimActive)
+	a.Usage = storedAt(12, 34, t0)
+	savePool(shareDir, &Pool{Credentials: []*Entry{a, signIn("B")}})
+	r := claimer(t, "pc-1", shareDir)
+	var out strings.Builder
+	if err := printStatus(&out, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"SIGN-IN", "alpha", "active since", "5h 12% week 34%", "free", "not measured yet"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("status lacks %q:\n%s", want, out.String())
+		}
+	}
+	out.Reset()
+	if err := runRelease(&out, r, "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "released sign-in") || !strings.Contains(out.String(), "must not be running on alpha") {
+		t.Fatalf("release said:\n%s", out.String())
 	}
 }
