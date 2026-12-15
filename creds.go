@@ -172,6 +172,72 @@ func writeActive(dir string, raw json.RawMessage) error {
 	return atomicWrite(path, data)
 }
 
+// stateFileName is Claude Code's own state file. Next to much else it holds
+// who is logged in (oauthAccount) and a snapshot of that account's usage
+// (cachedUsageUtilization) that `/usage` answers from for about a minute.
+const stateFileName = ".claude.json"
+
+// stateKeys are the entries of the state file that describe the logged-in
+// account. Claude Code rebuilds both from the credential when they are missing.
+var stateKeys = []string{"oauthAccount", "cachedUsageUtilization"}
+
+// statePath returns where Claude Code keeps its state file for config
+// directory dir: inside the directory when CLAUDE_CONFIG_DIR names it, and
+// next to the default ~/.claude otherwise.
+func statePath(dir string) string {
+	if os.Getenv("CLAUDE_CONFIG_DIR") == "" {
+		if home, err := os.UserHomeDir(); err == nil && filepath.Clean(dir) == filepath.Join(home, ".claude") {
+			return filepath.Join(home, stateFileName)
+		}
+	}
+	return filepath.Join(dir, stateFileName)
+}
+
+// forgetAccount removes what the state file remembers about the logged-in
+// account. Without this, Claude Code goes on believing the previous account
+// is logged in after a switch, and `/usage` reports that account's figures
+// from its snapshot instead of asking for the new one's.
+func forgetAccount(path string) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytes.TrimSpace(data)) == 0) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	found := false
+	for _, k := range stateKeys {
+		if _, ok := top[k]; ok {
+			delete(top, k)
+			found = true
+		}
+	}
+	if !found {
+		return nil
+	}
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, out)
+}
+
+// switchActive makes another account the active one: it writes the
+// credential and makes Claude Code forget the account it replaces.
+func switchActive(dir string, raw json.RawMessage) error {
+	if err := writeActive(dir, raw); err != nil {
+		return err
+	}
+	if err := forgetAccount(statePath(dir)); err != nil {
+		return fmt.Errorf("clear the previous account from %s: %w", stateFileName, err)
+	}
+	return nil
+}
+
 // atomicWrite writes data to path with mode 600 through a temp file and a
 // rename, so readers never see a half-written file.
 func atomicWrite(path string, data []byte) error {

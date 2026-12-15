@@ -44,7 +44,7 @@ Every 5 minutes:
 
 1. **Capture.** The credential in `~/.claude/.credentials.json` is copied into the pool, `~/.claude/.credentials.rotation.json`.
 2. **Measure.** `claude -p "/usage"` is run and the `Current session` (5-hour) and `Current week` percentages are read. The weekly figure is the highest of the weekly lines.
-3. **Rotate.** If either figure is at or above the threshold, the next account in the pool that is below it is written into `.credentials.json` and measured straight away. If it turns out to be full too, the one after it is tried.
+3. **Rotate.** If either figure is at or above the threshold, the next account in the pool that is below it is written into `.credentials.json` and measured straight away. The switch also removes `oauthAccount` and `cachedUsageUtilization` from Claude Code's state file (`~/.claude.json`): Claude Code rebuilds both from the new credential, and with them left in place `/usage` would go on reporting the previous account's figures for about a minute. If it turns out to be full too, the one after it is tried.
 4. **All full.** If every usable account is at or above the threshold, the least-used one is activated and a warning is sent: a log line, a desktop notification, and an entry in the log file. The warning repeats at most once an hour.
 
 Usage can only be measured for the active account, so figures for the others are last-known values. A stored 5-hour figure older than 5 hours, or a weekly figure older than 7 days, counts as reset.
@@ -62,7 +62,7 @@ The time in brackets is the age of the figure; with a share, the figures of acco
 A credential is used only if it passes two checks:
 
 - **Structure:** it has an access token, a refresh token and an account id, and its refresh token has not expired.
-- **Live:** when it is switched in, the usage check must succeed. If it fails while the previous account worked seconds earlier, the credential is treated as rejected.
+- **Live:** when it is switched in, the usage check must succeed. If it fails while the previous account worked seconds earlier, the credential is treated as rejected. A check that says nothing about the credential does not count: a timeout, or `/usage` printing its first line but no figures, which is what happens when the usage service answers 429 (too many requests). In that case the previous account is switched back in and the next check tries again.
 
 A credential that fails stays in the pool marked `"invalid": true` with a reason and a date, and is never activated. It becomes valid again when you `/login` as that account. One that has been invalid for more than 60 days is deleted, locally and on the share.
 

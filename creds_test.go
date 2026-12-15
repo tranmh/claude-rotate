@@ -123,3 +123,86 @@ func TestUpsertClearsInvalid(t *testing.T) {
 		t.Fatalf("still invalid after fresh capture: %+v", e)
 	}
 }
+
+func TestSwitchActiveForgetsPreviousAccount(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	state := filepath.Join(dir, stateFileName)
+	if err := os.WriteFile(state, []byte(`{"numStartups":7,"oauthAccount":{"accountUuid":"A"},"cachedUsageUtilization":{"accountUuid":"A","utilization":{"five_hour":{"utilization":96}}},"big":12345678901234567890,"projects":{"/x":{"a":"<b>"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := switchActive(dir, oauth("B")); err != nil {
+		t.Fatal(err)
+	}
+	if got := activeUUID(t, dir); got != "B" {
+		t.Fatalf("active account = %s, want B", got)
+	}
+	data, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range stateKeys {
+		if _, ok := top[k]; ok {
+			t.Errorf("%s is still in the state file", k)
+		}
+	}
+	if string(top["numStartups"]) != "7" || string(top["big"]) != "12345678901234567890" {
+		t.Errorf("other keys changed: %s", data)
+	}
+	var projects map[string]map[string]string
+	if err := json.Unmarshal(top["projects"], &projects); err != nil || projects["/x"]["a"] != "<b>" {
+		t.Errorf("projects changed: %s (%v)", top["projects"], err)
+	}
+}
+
+func TestForgetAccountLeavesOtherFilesAlone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, stateFileName)
+	if err := forgetAccount(path); err != nil {
+		t.Fatalf("missing file: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("a missing state file was created")
+	}
+	const plain = "{\n  \"numStartups\": 7\n}\n"
+	if err := os.WriteFile(path, []byte(plain), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetAccount(path); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != plain {
+		t.Errorf("a file without account keys was rewritten: %q", data)
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetAccount(path); err == nil {
+		t.Error("no error for a corrupt state file")
+	}
+	if data, _ := os.ReadFile(path); string(data) != "{not json" {
+		t.Errorf("a corrupt state file was changed: %q", data)
+	}
+}
+
+func TestStatePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if got, want := statePath(filepath.Join(home, ".claude")), filepath.Join(home, stateFileName); got != want {
+		t.Errorf("default directory: %s, want %s", got, want)
+	}
+	other := filepath.Join(home, "other")
+	if got, want := statePath(other), filepath.Join(other, stateFileName); got != want {
+		t.Errorf("-claude-dir: %s, want %s", got, want)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	if got, want := statePath(filepath.Join(home, ".claude")), filepath.Join(home, ".claude", stateFileName); got != want {
+		t.Errorf("CLAUDE_CONFIG_DIR set: %s, want %s", got, want)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -69,5 +70,17 @@ func TestScore(t *testing.T) {
 	}
 	if got := score(u, t0.Add(8*24*time.Hour)); got != 0 {
 		t.Fatalf("after week window = %d", got)
+	}
+}
+
+// Output of `claude -p "/usage"` when the usage endpoint answers 429,
+// captured from Claude Code 2.1.347: the first line and nothing else.
+func TestParseUsageWithoutFiguresIsTransient(t *testing.T) {
+	_, err := parseUsage("You are currently using your subscription to power your Claude Code usage\n")
+	if !errors.Is(err, errTransient) {
+		t.Fatalf("err = %v, want a transient failure", err)
+	}
+	if _, err := parseUsage("Not logged in"); err == nil || errors.Is(err, errTransient) {
+		t.Fatalf("err = %v, want a failure that is not transient", err)
 	}
 }

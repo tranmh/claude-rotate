@@ -533,3 +533,48 @@ func TestAgo(t *testing.T) {
 		}
 	}
 }
+
+// A switch must clear Claude Code's memory of the previous account, or the
+// next `/usage` reports that account's figures for the new one.
+func TestCycleSwitchClearsAccountState(t *testing.T) {
+	const state = `{"oauthAccount":{"accountUuid":"A"},"cachedUsageUtilization":{"accountUuid":"A"},"numStartups":7}`
+	hasAccount := func(f *fixture) bool {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(f.dir, stateFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(data, []byte(`"numStartups"`)) {
+			t.Fatalf("other state was lost: %s", data)
+		}
+		return bytes.Contains(data, []byte("oauthAccount")) || bytes.Contains(data, []byte("cachedUsageUtilization"))
+	}
+	for _, tc := range []struct {
+		name    string
+		usageA  int
+		cleared bool
+	}{{"no switch", 10, false}, {"switch", 95, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, []string{"A", "B"}, nil)
+			if err := os.WriteFile(filepath.Join(f.dir, stateFileName), []byte(state), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.real["A"] = Usage{SessionPct: tc.usageA}
+			f.real["B"] = Usage{SessionPct: 5}
+			// The CLI must find the state already cleared when it measures B.
+			inner := f.r.measure
+			f.r.measure = func(ctx context.Context) (Usage, error) {
+				if activeUUID(t, f.dir) == "B" && hasAccount(f) {
+					t.Error("B was measured with A's account state still in place")
+				}
+				return inner(ctx)
+			}
+			if err := f.r.cycle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := hasAccount(f); got == tc.cleared {
+				t.Errorf("account state present = %v, want %v", got, !tc.cleared)
+			}
+		})
+	}
+}

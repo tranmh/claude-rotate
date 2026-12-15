@@ -132,7 +132,7 @@ func (r *rotator) bootstrap(p *Pool, cause error) (acctKey, error) {
 		r.logf("dry run: would log in with account %s from the pool", best.key())
 		return acctKey{}, cause
 	}
-	if err := writeActive(r.dir, best.OAuth); err != nil {
+	if err := switchActive(r.dir, best.OAuth); err != nil {
 		return acctKey{}, fmt.Errorf("log in with account %s: %w", best.key(), err)
 	}
 	r.logf("%v; logged in with account %s from the pool", cause, best.key())
@@ -267,7 +267,7 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 			r.logf("dry run: would switch to account %s", e.key())
 			return nil
 		}
-		if err := writeActive(r.dir, e.OAuth); err != nil {
+		if err := switchActive(r.dir, e.OAuth); err != nil {
 			return fmt.Errorf("switch to account %s: %w", e.key(), err)
 		}
 		current = e.key()
@@ -283,7 +283,7 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 			continue
 		default:
 			// Nothing learned about this credential; go back to the one that worked.
-			if werr := writeActive(r.dir, orig.OAuth); werr != nil {
+			if werr := switchActive(r.dir, orig.OAuth); werr != nil {
 				return errors.Join(err, fmt.Errorf("switch back to account %s: %w", active, werr))
 			}
 			r.logf("switched back to account %s", active)
@@ -305,7 +305,7 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 	}
 	be := p.Credentials[lowest(p, p.find(active), r.now())]
 	if be.key() != current {
-		if err := writeActive(r.dir, be.OAuth); err != nil {
+		if err := switchActive(r.dir, be.OAuth); err != nil {
 			return fmt.Errorf("switch to account %s: %w", be.key(), err)
 		}
 		r.logf("switched to least-used account %s", be.key())

@@ -19,6 +19,10 @@ var (
 	resetsRe  = regexp.MustCompile(`resets (.+)$`)
 )
 
+// signedInLine is part of the first line `/usage` prints for a signed-in
+// subscription account, with or without figures after it.
+const signedInLine = "currently using your subscription"
+
 // parseUsage extracts the 5-hour and weekly percentages from the output of
 // `claude -p "/usage"`. The weekly figure is the highest of the weekly lines.
 // MeasuredAt is left for the caller to fill in.
@@ -45,6 +49,10 @@ func parseUsage(out string) (Usage, error) {
 		}
 	}
 	switch {
+	case !haveSession && !haveWeek && strings.Contains(out, signedInLine):
+		// The CLI is signed in but could not load the figures, typically
+		// because the usage endpoint answered 429 (too many requests).
+		return u, fmt.Errorf("%w: /usage printed no figures, the usage data could not be loaded", errTransient)
 	case !haveSession && !haveWeek:
 		return u, errors.New("no 'Current session' or 'Current week' line in /usage output")
 	case !haveSession:
