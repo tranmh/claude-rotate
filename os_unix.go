@@ -13,6 +13,10 @@ import (
 	"syscall"
 )
 
+// singleLock keeps the lock file referenced: without that, the garbage
+// collector closes the file, which gives the lock up.
+var singleLock *os.File
+
 // lockSingle takes the lock that keeps a second rotator from running against
 // the same config directory. The lock lasts until the process exits.
 func lockSingle(path string) error {
@@ -24,7 +28,8 @@ func lockSingle(path string) error {
 		f.Close()
 		return errAlreadyRunning
 	}
-	return nil // f stays open on purpose
+	singleLock = f // stays open on purpose
+	return nil
 }
 
 // hideWindow does nothing here; child processes have no window of their own.
