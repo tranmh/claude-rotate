@@ -220,13 +220,20 @@ From one PC, with the background copy stopped, run the `-share-init` command the
 ## Commands
 
 ```bash
+claude-rotate -list                   # the accounts with their numbers, and which are available
+claude-rotate -switch 2               # make account number 2 the active one on this PC
+claude-rotate -switch "jane example"  # the same by name: words of the e-mail address, organization or id
 claude-rotate -status                 # every sign-in: account, the PC that holds it, state, usage
 claude-rotate -release <pc name>      # give back every sign-in that PC holds
 claude-rotate -release <sign-in id>   # give back one sign-in (at least the first 4 characters of its id)
 claude-rotate -release <account>      # give back the sign-ins of accounts whose label starts with this
 ```
 
-Both take `-share` (or `CLAUDE_ROTATE_SHARE`) and `-claude-dir` like the service, and can run while it runs. `-status` writes nothing; it shows the local pool merged with the share. Its states are `active`, `draining` (kept for a Claude Code session that is still open after a switch), `measuring` (claimed for a measurement on the side) and `free`.
+All take `-share` (or `CLAUDE_ROTATE_SHARE`) and `-claude-dir` like the service, and can run while it runs. `-status` writes nothing; it shows the local pool merged with the share. Its states are `active`, `draining` (kept for a Claude Code session that is still open after a switch), `measuring` (claimed for a measurement on the side) and `free`.
+
+`-list` numbers the accounts in the order in which they first appear in this PC's pool file, `.credentials.rotation.v2.json`, starting at 1. The order can differ between PCs, and numbers move up when an account is deleted, so look before you use one.
+
+`-switch` changes the account at once, whatever the usage of either. It takes a number from `-list`, or a name: upper and lower case are the same, and with several words all must match, which tells apart two organizations of one e-mail address. If nothing or more than one account matches, or the account is not available, nothing changes and the list is printed. An account is available if it has a sign-in that is valid and that no other PC holds. The running claude-rotate does the switch, usually within two seconds, or after its current check; if none runs, the command does it itself. The previous sign-in drains as after any switch, so **restart Claude Code** to use the new account. The account is not kept against the threshold: if it is at or above it, the next check switches away again when a less used account is free. With the share away, `-switch` fails.
 
 `-release` removes the claims on the share, from any PC; without a share, from the local pool. Use it for a PC that is switched off or broken and holds sign-ins that others need. **Claude Code must not be running on the PC the sign-in is taken from**: a session there still has the sign-in and would end it for the next PC when it renews it. That PC empties its credential file as soon as its claude-rotate sees the release, within 30 seconds if it runs, otherwise when it starts, and tells you to restart Claude Code.
 
@@ -245,6 +252,8 @@ Both take `-share` (or `CLAUDE_ROTATE_SHARE`) and `-claude-dir` like the service
 | `-share-timeout` | `15s` | give up on a share operation after this long |
 | `-park-after` | `10m` | give the sign-in back after this long without a Claude Code process; `0` = never |
 | `-status` | off | print every sign-in and exit, see [Commands](#commands) |
+| `-list` | off | list the accounts and exit, see [Commands](#commands) |
+| `-switch` | | switch to an account by number or name and exit, see [Commands](#commands) |
 | `-release` | | remove claims and exit, see [Commands](#commands) |
 
 Only one copy can run per config directory; a second one exits with an error.
@@ -259,6 +268,7 @@ Only one copy can run per config directory; a second one exits with an error.
 | `~/.claude/.credentials.rotation.id` | this PC's id and name (the host name), as the claims show it |
 | `~/.claude/credentials-rotation.log` | log; contains no tokens. Kept below 5 MB: when it gets there, the oldest lines are dropped and the newest 2.5 MB (about a month with three accounts at one check every 5 minutes) stay |
 | `~/.claude/.credentials.rotation.share.json` | what the share looked like when it was last read, to create its pool file again if the share is emptied |
+| `~/.claude/.credentials.rotation.switch.json` | a `-switch` request to the running claude-rotate and its answer; exists only for a moment, contains no tokens |
 | `~/.claude/.credentials.rotation.lock` | single-instance lock |
 | `~/.config/claude-rotate.env` | Linux: share path for the service |
 | `~/.config/.fritz-credentials` | Linux, FRITZ!Box share only: the login `/etc/fstab` uses to mount it |
@@ -321,6 +331,7 @@ The simulation runs whole installations (up to 10 PCs and 20 licenses) against a
 |---|---|
 | `main.go` | flags, logging, the loop, `-status` and `-release` |
 | `rotate.go` | the fast check (capture, give back, drain) and the check (measure, rotate) |
+| `switch.go` | `-list` and `-switch` |
 | `creds.go` | credential and pool files, sign-ins, migration from version 1, validity, purging |
 | `usage.go` | running and parsing `claude -p "/usage"` |
 | `e2e/sim` | the simulated `claude` CLI and Anthropic service of the simulation tests |

@@ -48,7 +48,15 @@ func main() {
 	parkAfter := flag.Duration("park-after", defaultParkAfter, "give the sign-in back when no Claude process has run for this long (0 = never)")
 	status := flag.Bool("status", false, "print every sign-in with its account, the PC that holds it, its state and usage, and exit")
 	release := flag.String("release", "", "remove the claims that match a PC name, a sign-in id or the start of an account label, from any PC, and exit")
+	list := flag.Bool("list", false, "print the accounts with the numbers -switch takes, say which are available, and exit")
+	switchTo := flag.String("switch", "", "make an account the active one on this PC and exit: its number in -list, or part of its e-mail address, organization name or id")
 	flag.Parse()
+	switching := false
+	flag.Visit(func(f *flag.Flag) { switching = switching || f.Name == "switch" })
+	if switching && flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "claude-rotate: unexpected %q; put a name of several words in quotes and other options before -switch\n", flag.Args())
+		os.Exit(2)
+	}
 
 	if *threshold < 1 || *threshold > 100 {
 		fmt.Fprintln(os.Stderr, "claude-rotate: -threshold must be between 1 and 100")
@@ -66,27 +74,45 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *status || *release != "" {
+	var request *switchRequest
+	if *status || *list || switching || *release != "" {
 		r := &rotator{dir: *dir, now: time.Now, logf: func(string, ...any) {}}
 		if *sharePath != "" {
 			r.share = newShare(*sharePath, false, *shareTimeout)
 			r.share.track(*dir)
 		}
 		var err error
-		if *status {
+		switch {
+		case *status:
 			err = printStatus(os.Stdout, r)
-		} else {
+		case *list:
+			err = runList(os.Stdout, r)
+		case switching:
+			request, err = prepareSwitch(os.Stdout, r, *switchTo, *dryRun)
+		default:
 			err = runRelease(os.Stdout, r, *release)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "claude-rotate:", err)
 			os.Exit(1)
 		}
-		return
+		if request == nil {
+			return
+		}
 	}
 
 	// Only one rotator may run per config directory.
-	if err := lockSingle(filepath.Join(*dir, lockFileName)); errors.Is(err, errAlreadyRunning) {
+	if err := lockSingle(filepath.Join(*dir, lockFileName)); errors.Is(err, errAlreadyRunning) && request != nil {
+		// The running rotator owns the files: it does the switch.
+		if err = writeSwitch(*dir, request); err == nil {
+			err = finishSwitch(os.Stdout, *dir, request)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "claude-rotate:", err)
+			os.Exit(1)
+		}
+		return
+	} else if errors.Is(err, errAlreadyRunning) {
 		fmt.Fprintln(os.Stderr, "claude-rotate: another instance is already running for", *dir)
 		os.Exit(1)
 	} else if err != nil {
@@ -142,6 +168,23 @@ func main() {
 		}
 	}
 
+	if request != nil {
+		// No rotator runs, so this process does the switch, in one fast check.
+		if *sharePath == "" && sharedBefore(*dir) {
+			err = errors.New("this PC shares its pool, and claude-rotate is not running: start it, or name the share with -share")
+		} else if err = writeSwitch(*dir, request); err == nil {
+			if err = r.watch(); err == nil {
+				err = finishSwitch(os.Stdout, *dir, request)
+			}
+			os.Remove(filepath.Join(*dir, switchFileName))
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "claude-rotate:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -194,17 +237,9 @@ const watchEvery = 2 * time.Second
 // one is configured: its id, account, the PC that holds it, the state of
 // the claim and the account's last-known usage. It writes nothing.
 func printStatus(w io.Writer, r *rotator) error {
-	p, err := loadPool(r.dir)
+	p, err := viewPool(w, r)
 	if err != nil {
 		return err
-	}
-	if r.share != nil {
-		remote, err := r.share.read()
-		if err != nil {
-			fmt.Fprintf(w, "share %s cannot be read (%v); showing this PC's last copy\n\n", r.share.path, err)
-		} else {
-			mergePools(p, remote)
-		}
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "SIGN-IN\tACCOUNT\tHELD BY\tSTATE\tUSAGE")
@@ -242,4 +277,53 @@ func runRelease(w io.Writer, r *rotator, target string) error {
 	}
 	fmt.Fprintf(w, "Claude Code must not be running on %s: an open session there still holds the sign-in and would end it for the next PC. That PC empties its credential file as soon as its claude-rotate sees the release.\n", strings.Join(pcs, ", "))
 	return nil
+}
+
+// runList prints the accounts and how to switch to one.
+func runList(w io.Writer, r *rotator) error {
+	if err := r.ensureIdentity(); err != nil {
+		return err
+	}
+	p, err := viewPool(w, r)
+	if err != nil {
+		return err
+	}
+	return printAccounts(w, r, p)
+}
+
+// prepareSwitch turns what the user typed after -switch into a request. If
+// no account fits it, or the account is not available, it lists the
+// accounts. The request is nil when there is nothing to do.
+func prepareSwitch(w io.Writer, r *rotator, target string, dryRun bool) (*switchRequest, error) {
+	if err := r.ensureIdentity(); err != nil {
+		return nil, err
+	}
+	p, err := viewPool(w, r)
+	if err != nil {
+		return nil, err
+	}
+	k, err := findAccount(p, target)
+	if err == nil {
+		if e, state := p.pick(k, r.pcID, r.now()); e == nil {
+			err = fmt.Errorf("account %s is %s", p.label(k), state)
+		}
+	}
+	if err != nil {
+		printAccounts(w, r, p)
+		return nil, err
+	}
+	if dryRun {
+		fmt.Fprintf(w, "dry run: would switch to account %s\n", p.label(k))
+		return nil, nil
+	}
+	return &switchRequest{ID: newID(), Account: k.Account, Org: k.Org, At: r.now().UTC()}, nil
+}
+
+// finishSwitch waits for the answer to request q and prints it.
+func finishSwitch(w io.Writer, dir string, q *switchRequest) error {
+	msg, err := awaitSwitch(w, dir, q.ID, switchWait)
+	if err == nil {
+		fmt.Fprintln(w, msg)
+	}
+	return err
 }

@@ -282,8 +282,8 @@ func (r *rotator) fill(e *Entry) error {
 // check. It never runs the CLI. It compares the credential file and the
 // Claude processes of this PC with the claims in the pool and acts on what
 // changed: it stores a renewed sign-in at once, captures a new /login,
-// gives a PC on which Claude starts a free sign-in, gives a sign-in back
-// when Claude has not run for a while, and ends draining.
+// gives a PC on which Claude starts a free sign-in, carries out a -switch,
+// gives a sign-in back when Claude has not run for a while, and ends draining.
 func (r *rotator) watch() (err error) {
 	if err := r.ensureIdentity(); err != nil {
 		return err
@@ -319,6 +319,7 @@ func (r *rotator) watchPool(p *Pool, synced bool) error {
 	}
 	err := r.watchFile(p, pids, known)
 	r.knowFile = r.knowFile || err == nil
+	r.watchSwitch(p, err)
 	r.watchClaims(p, pids, known)
 	return err
 }
