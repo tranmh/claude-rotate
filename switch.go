@@ -62,20 +62,28 @@ func writeSwitch(dir string, q *switchRequest) error {
 // pick returns the sign-in with which the PC with id pc can use account k,
 // and describes the account's state on that PC. The sign-in is nil when
 // there is none. It is the one this PC has active, else one that still
-// drains here, else a free one.
+// drains here, else a free one. The reasons why there is none name each
+// sign-in, because an account can have several in different states; the
+// invalid ones come last.
 func (p *Pool) pick(k acctKey, pc string, now time.Time) (e *Entry, state string) {
 	var draining, free *Entry
-	var why []string
+	var why, invalid []string
 	for _, e := range p.entriesOf(k) {
+		name := "sign-in " + short(e.ID)
 		switch {
 		case e.Invalid:
-			why = append(why, "invalid: "+e.InvalidReason)
+			if e.InvalidReason == reasonStaleDrain {
+				// The full reason is long; -status prints it.
+				invalid = append(invalid, name+" is retired (see -status)")
+			} else {
+				invalid = append(invalid, name+" is invalid: "+e.InvalidReason)
+			}
 		case e.usable():
 			if free == nil {
 				free = e
 			}
 		case !e.heldBy(pc):
-			why = append(why, fmt.Sprintf("held by %s (%s)", e.Claim.Name, e.Claim.State))
+			why = append(why, fmt.Sprintf("%s is held by %s (%s)", name, e.Claim.Name, e.Claim.State))
 		case e.Claim.State == claimActive:
 			return e, "active on this PC"
 		case e.Claim.State == claimMeasuring:
@@ -90,7 +98,7 @@ func (p *Pool) pick(k acctKey, pc string, now time.Time) (e *Entry, state string
 			if int64(m.ExpiresAt) > now.Add(renewMargin).UnixMilli() {
 				draining = e
 			} else {
-				why = append(why, "draining on this PC with an expired access token")
+				why = append(why, name+" is draining on this PC with an expired access token")
 			}
 		}
 	}
@@ -100,7 +108,7 @@ func (p *Pool) pick(k acctKey, pc string, now time.Time) (e *Entry, state string
 	case free != nil:
 		return free, "available"
 	}
-	return nil, "not available: " + strings.Join(why, "; ")
+	return nil, "not available: " + strings.Join(append(why, invalid...), "; ")
 }
 
 // viewPool returns the pool as this PC sees it: the local file, merged with

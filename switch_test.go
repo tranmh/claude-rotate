@@ -153,9 +153,23 @@ func TestFindAccountAndList(t *testing.T) {
 	if len(lines) != 4 {
 		t.Fatalf("want one line per account:\n%s", out.String())
 	}
-	for i, want := range []string{"STATE", "active on this PC", "available", "not available: held by other"} {
+	for i, want := range []string{"STATE", "active on this PC", "available", "not available: sign-in id-cccc is held by other"} {
 		if !strings.HasSuffix(strings.TrimSpace(lines[i]), want) && !strings.Contains(lines[i], "  "+want) {
 			t.Errorf("line %d lacks %q: %s", i, want, lines[i])
 		}
+	}
+}
+
+// An account with several sign-ins says which one is in which state.
+func TestListNamesEachSignIn(t *testing.T) {
+	retired, held := signIn("A"), signIn("A")
+	retired.ID, held.ID = "b36721966dc677f4", "dcc418ff169c9cae"
+	retired.markInvalid(reasonStaleDrain, t0)
+	claimed(held, "other", claimActive)
+	p := &Pool{Credentials: []*Entry{retired, held}}
+	e, state := p.pick(held.key(), testPC, t0)
+	want := "not available: sign-in dcc418ff is held by other (active); sign-in b3672196 is retired (see -status)"
+	if e != nil || state != want {
+		t.Errorf("got %v, %q; want %q", e, state, want)
 	}
 }
