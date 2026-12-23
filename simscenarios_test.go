@@ -1030,6 +1030,66 @@ func TestSimExclusiveSwitchDrains(t *testing.T) {
 	w.settle()
 }
 
+// Exclusive sign-ins, scenario 13. A session stays open after a switch until
+// the access token of the old sign-in has expired, so the sign-in is retired
+// when the session ends. The test that follows finds out whether the session
+// renewed it: if not, it is used again; if so, it is dead, and it is deleted
+// after a day because the account has another sign-in.
+func TestSimExclusiveRetiredSignInIsTested(t *testing.T) {
+	t.Parallel()
+	for _, renews := range []bool{false, true} {
+		t.Run(fmt.Sprintf("renewed=%v", renews), func(t *testing.T) {
+			t.Parallel()
+			w := newSimWorld(t, simDefaults(2, 3))
+			w.setup()
+			p0 := w.pcs[0]
+			old := p0.active()
+			id := ""
+			for _, e := range w.sharePool().Credentials {
+				if simKey(e) == old {
+					id = e.ID
+				}
+			}
+			w.fill(old, 95)
+			w.within("pc00 switches", 15*time.Minute, func() string {
+				if p0.active() == old {
+					return "pc00 is still on " + old
+				}
+				return ""
+			})
+			w.run(9 * time.Hour)
+			if renews {
+				if err := p0.work(0, 0); err != nil {
+					w.find("the open window cannot renew its sign-in: %v", err)
+				}
+			}
+			p0.restartClaude()
+			w.run(2 * time.Minute)
+			if err := p0.work(0, 0); err != nil { // renews the active one, so that it is measured
+				w.find("pc00 cannot work after the restart: %v", err)
+			}
+			want := ""
+			if renews {
+				want = reasonRefused
+			}
+			w.within("the retired sign-in is tested", 15*time.Minute, func() string {
+				if e := w.sharePool().byID(id); e == nil || e.InvalidReason != want {
+					return fmt.Sprintf("it is %+v", e)
+				}
+				return ""
+			})
+			if renews {
+				w.pcs[1].login(old) // the account gets another sign-in
+				w.run(25 * time.Hour)
+				if w.sharePool().byID(id) != nil {
+					w.find("the refused sign-in was not deleted")
+				}
+			}
+			w.settle()
+		})
+	}
+}
+
 // Exclusive sign-ins, scenario 8. A PC that is silent keeps its sign-in:
 // asleep with Claude open, or switched off hard. Nobody takes it. -release
 // from another PC frees the sign-in of the switched-off PC, which empties

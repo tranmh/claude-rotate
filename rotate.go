@@ -19,6 +19,10 @@ const (
 	weekWindow    = 7 * 24 * time.Hour
 	warnEvery     = time.Hour
 
+	// retestEvery is how long to wait after a test of a retired sign-in
+	// that showed nothing.
+	retestEvery = time.Hour
+
 	defaultParkAfter  = 10 * time.Minute
 	defaultShareEvery = 30 * time.Second
 
@@ -30,6 +34,11 @@ const (
 // reasonStaleDrain is why a sign-in is retired when it drained for longer
 // than its access token lived, see endDrain.
 const reasonStaleDrain = "its access token expired while Claude processes that held it were still running; one of them may have renewed it without saving the new tokens, and the copy in the pool would end the sign-in if it were used"
+
+// reasonRefused is the verdict on a retired sign-in that failed its test,
+// see testRetired. Both reasons are compared as text, also by other PCs
+// through the share: do not reword them.
+const reasonRefused = "its access token expired while Claude processes that held it were still running, and the server refused it when it was tested afterwards"
 
 // score is the figure compared with the threshold: the higher of the 5-hour
 // and weekly percentages. A stored figure older than its own window has
@@ -100,6 +109,7 @@ type rotator struct {
 	lastWait   time.Time            // last warning that no sign-in is free
 	measured   map[string]time.Time // sign-in -> last successful measurement on the side
 	waitRenew  string               // the active sign-in is not measured until Claude renews it
+	retested   map[string]time.Time // retired sign-in -> last test of it
 	emptiedID  string               // the sign-in that was in the credential file when this rotator emptied it
 }
 
@@ -729,7 +739,8 @@ func (r *rotator) park(p *Pool, e *Entry) {
 // endDrain releases a sign-in whose processes have all exited. If its
 // access token expired while they ran, one of them may have renewed it and
 // kept the new tokens to itself: the refresh token in the pool may then be
-// spent, and using it would end the sign-in. Such a sign-in is retired.
+// spent, and using it would end the sign-in. Such a sign-in is retired; the
+// next check tests it once, see testRetired.
 func (r *rotator) endDrain(p *Pool, e *Entry) {
 	var m oauthMeta
 	json.Unmarshal(e.OAuth, &m)
@@ -884,6 +895,61 @@ func (r *rotator) measureIdle(ctx context.Context, p *Pool, active acctKey) {
 	}
 }
 
+// testRetired tries each retired sign-in (see endDrain) once. The processes
+// that held it have exited and no PC holds it, so nobody can be hurt if its
+// refresh token turns out to be spent. If the CLI can sign in with it, the
+// renewed copy is stored and the sign-in is free again. If the server
+// refuses it, only a new /login helps, and purgeInvalid deletes it soon. A
+// test that shows neither is repeated after retestEvery. The caller has just
+// measured the active account, which proves that the CLI and the network work.
+func (r *rotator) testRetired(ctx context.Context, p *Pool) {
+	if r.idleMeasure == nil {
+		return
+	}
+	var ids []string
+	for _, e := range p.Credentials {
+		if e.retired() && e.Claim == nil {
+			ids = append(ids, e.ID)
+		}
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if t, ok := r.retested[id]; ok && r.now().Sub(t) < retestEvery {
+			continue
+		}
+		if r.dryRun {
+			r.logf("dry run: would test the retired %s", p.byID(id).signIn())
+			continue
+		}
+		e, u, renewed, err := r.measureFree(ctx, p, id)
+		if e == nil {
+			if errors.Is(err, errShareAway) {
+				return
+			}
+			continue // another PC tests it, or has done so
+		}
+		if r.retested == nil {
+			r.retested = map[string]time.Time{}
+		}
+		r.retested[id] = r.now()
+		if err == nil {
+			p.setUsage(e.key(), u)
+		}
+		switch {
+		case err == nil || renewed:
+			r.logf("the retired %s still works and can be used again", e.signIn())
+		case errors.Is(err, errSignedOut) && ctx.Err() == nil:
+			e.markInvalid(reasonRefused, r.now())
+			r.logf("the retired %s was tested and refused; the account needs a new /login if it has no other sign-in: %v", e.signIn(), err)
+		default:
+			r.logf("the retired %s could not be tested, will retry: %v", e.signIn(), err)
+		}
+		r.releaseClaim(p, e)
+	}
+}
+
 // replaceSignedOut deals with an active sign-in the CLI cannot sign in
 // with, for example after a /logout elsewhere ended it. That alone proves
 // nothing: a CLI that changed what it prints would look the same. So free
@@ -1031,6 +1097,7 @@ func (r *rotator) cycle(ctx context.Context) (err error) {
 	}
 	r.logf("account %s: 5h %d%%, week %d%% (threshold %d%%)", p.label(act.key()), u.SessionPct, u.WeekPct, r.threshold)
 	// Before deciding: a rotation should see current figures of the others.
+	r.testRetired(ctx, p)
 	r.measureIdle(ctx, p, act.key())
 	if score(&u, r.now()) < r.threshold {
 		r.lastWarn = time.Time{}

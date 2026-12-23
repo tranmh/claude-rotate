@@ -231,6 +231,10 @@ func (e *Entry) heldBy(pc string) bool { return e.Claim != nil && e.Claim.PC == 
 // and nothing is known against it.
 func (e *Entry) usable() bool { return e.Claim == nil && !e.Invalid }
 
+// retired reports whether the sign-in was retired after a long drain and has
+// not been tested since, see testRetired.
+func (e *Entry) retired() bool { return e.Invalid && e.InvalidReason == reasonStaleDrain }
+
 // store replaces the tokens of the sign-in with a copy the holder found in
 // its credential file or got back from the CLI. Storing new tokens clears an
 // invalid flag: they were just issued.
@@ -742,18 +746,35 @@ func (p *Pool) checkEntries(now time.Time) []*Entry {
 	return flagged
 }
 
-// purgeInvalid deletes entries that have been invalid for longer than maxAge
-// and returns them. maxAge 0 disables purging. Every machine
+// refusedKeep is how long a retired sign-in that the server refused stays in
+// the pool when its account has another valid one. It is not deleted at once
+// so that the other PCs learn the verdict: one that still had the sign-in as
+// merely retired would bring it back and test it again.
+const refusedKeep = 24 * time.Hour
+
+// purgeInvalid deletes entries that have been invalid for longer than maxAge,
+// or than refusedKeep where that applies, and returns them. maxAge 0
+// disables purging. Every machine
 // applies the same rule after every merge, so a purged entry that a lagging
 // machine brings back is deleted again instead of spreading.
 func (p *Pool) purgeInvalid(now time.Time, maxAge time.Duration) []*Entry {
 	if maxAge <= 0 {
 		return nil
 	}
+	valid := map[acctKey]bool{}
+	for _, e := range p.Credentials {
+		if !e.Invalid {
+			valid[e.key()] = true
+		}
+	}
 	var removed []*Entry
 	kept := p.Credentials[:0]
 	for _, e := range p.Credentials {
-		if e.Invalid && e.InvalidAt != nil && now.Sub(*e.InvalidAt) > maxAge {
+		keep := maxAge
+		if e.InvalidReason == reasonRefused && valid[e.key()] {
+			keep = min(keep, refusedKeep)
+		}
+		if e.Invalid && e.InvalidAt != nil && now.Sub(*e.InvalidAt) > keep {
 			removed = append(removed, e)
 			continue
 		}

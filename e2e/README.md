@@ -51,7 +51,7 @@ A scenario does not check log lines. It checks what the PCs believe against what
 At every simulated minute, and at every moment a measuring directory exists:
 
 - Each sign-in is on at most one PC: in its credential file, in a measuring directory or in the memory of an open session. The credential file of a PC that is switched off does not count, because its rotator checks it before Claude Code can start; the sessions of a PC that sleeps do.
-- No sign-in was ended because a spent refresh token was used again.
+- No sign-in was ended because a spent refresh token was used again, except by the test of a retired sign-in that no open session holds.
 
 At every moment the scenario checks (`checkNow`), in addition:
 
@@ -62,7 +62,7 @@ At every moment the scenario checks (`checkNow`), in addition:
 After the installation was left alone for 2.5 hours (`settle`):
 
 - Every running PC and the share hold the same copy of every sign-in, the same verdict, the same claim and the same names.
-- No usable sign-in is marked invalid, and no dead one is trusted. Exceptions: a sign-in retired after a drain (see the known limits in the main README), and the copy of a draining sign-in, which the open session may have renewed without saving.
+- No usable sign-in is marked invalid, and no dead one is trusted. Exceptions: a sign-in retired after a drain and not tested yet (see the known limits in the main README), and the copy of a draining sign-in, which the open session may have renewed without saving.
 - No sign-in is still claimed for a measurement.
 - An account whose last `/login` is still good has a working copy somewhere: in a pool, a credential file or an open session. A retired sign-in is the exception above.
 - A running PC with something in its credential file holds that sign-in on the share; one with an empty file holds no active sign-in; one without Claude Code open holds nothing; one with Claude Code open has a sign-in if a free one exists.
@@ -112,6 +112,7 @@ The scenarios for one PC per sign-in (`TestSimExclusive...`):
 | 10 | `RaceForLastSignIn` | Two PCs start Claude Code at the same moment for the last free sign-in: exactly one gets it |
 | 11 | `RenewalThenQuickLogin` | Claude Code renews a sign-in, and a `/login` as another account follows seconds later: nothing is lost |
 | 12 | `MigrationFromVersion1` | Two PCs upgrade from version 1 an hour apart, both with the same sign-in in their credential file |
+| 13 | `RetiredSignInIsTested` | A session outlives the access token of a drained sign-in: the test afterwards frees the sign-in, or finds it dead and it is deleted a day after |
 
 ## Races
 

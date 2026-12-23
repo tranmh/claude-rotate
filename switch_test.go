@@ -168,7 +168,7 @@ func TestListNamesEachSignIn(t *testing.T) {
 	claimed(held, "other", claimActive)
 	p := &Pool{Credentials: []*Entry{retired, held}}
 	e, state := p.pick(held.key(), testPC, t0)
-	want := "not available: sign-in dcc418ff is held by other (active); sign-in b3672196 is retired (see -status)"
+	want := "not available: sign-in dcc418ff is held by other (active); sign-in b3672196 is retired until it has been tested (see -status)"
 	if e != nil || state != want {
 		t.Errorf("got %v, %q; want %q", e, state, want)
 	}

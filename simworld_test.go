@@ -87,6 +87,8 @@ type simWorld struct {
 
 	mu       sync.Mutex
 	findings []string
+
+	reuseOK map[int]bool // sign-ins that only the test of a retired sign-in ended
 }
 
 type simPC struct {

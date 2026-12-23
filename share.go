@@ -339,6 +339,23 @@ func claimKey(c *Claim) string {
 	return c.PC + "|" + c.State + "|" + c.Since.UTC().Format(time.RFC3339Nano)
 }
 
+// laterVerdict reports whether the invalid verdict of a replaces that of b.
+// Verdicts of the same moment are ordered by their text, so that every PC
+// picks the same one.
+func laterVerdict(a, b *Entry) bool {
+	var at, bt time.Time
+	if a.InvalidAt != nil {
+		at = *a.InvalidAt
+	}
+	if b.InvalidAt != nil {
+		bt = *b.InvalidAt
+	}
+	if !at.Equal(bt) {
+		return at.After(bt)
+	}
+	return a.InvalidReason > b.InvalidReason
+}
+
 // mergePools merges src into dst and returns the sign-ins that were new to
 // dst. Per sign-in: the tokens with the higher revision win, the claim with
 // the higher claim revision wins, the newer usage figure wins, nothing is
@@ -379,6 +396,10 @@ func mergePools(dst, src *Pool) (added []*Entry) {
 			} else {
 				d.Invalid, d.InvalidReason, d.InvalidAt = false, "", nil
 			}
+		}
+		if cmp == 0 && s.Invalid && d.Invalid && laterVerdict(s, d) {
+			// Both say invalid: the later verdict has the current reason.
+			d.InvalidReason, d.InvalidAt = s.InvalidReason, cloneEntry(s).InvalidAt
 		}
 		if s.ClaimRev > d.ClaimRev || (s.ClaimRev == d.ClaimRev && claimKey(s.Claim) > claimKey(d.Claim)) {
 			c := cloneEntry(s)
@@ -580,7 +601,8 @@ func (r *rotator) claimTx(p *Pool, change func(p *Pool) error) error {
 
 // setClaim sets the claim of sign-in id to this PC in the given state, or
 // releases it when state is "". It fails with a *heldError if another PC
-// holds the sign-in, and refuses to take an invalid one.
+// holds the sign-in, and refuses to take an invalid one, except to test one
+// that is retired.
 func (r *rotator) setClaim(p *Pool, id, state string) error {
 	return r.claimTx(p, func(p *Pool) error {
 		e := p.byID(id)
@@ -595,7 +617,7 @@ func (r *rotator) setClaim(p *Pool, id, state string) error {
 			return nil
 		case state == "":
 			e.Claim = nil
-		case e.Claim == nil && e.Invalid:
+		case e.Claim == nil && e.Invalid && !(state == claimMeasuring && e.retired()):
 			return fmt.Errorf("%s is invalid: %s", e.signIn(), e.InvalidReason)
 		case e.Claim != nil && e.Claim.State == state:
 			return nil

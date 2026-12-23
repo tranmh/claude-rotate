@@ -72,9 +72,9 @@ func (p *Pool) pick(k acctKey, pc string, now time.Time) (e *Entry, state string
 		name := "sign-in " + short(e.ID)
 		switch {
 		case e.Invalid:
-			if e.InvalidReason == reasonStaleDrain {
+			if e.retired() {
 				// The full reason is long; -status prints it.
-				invalid = append(invalid, name+" is retired (see -status)")
+				invalid = append(invalid, name+" is retired until it has been tested (see -status)")
 			} else {
 				invalid = append(invalid, name+" is invalid: "+e.InvalidReason)
 			}

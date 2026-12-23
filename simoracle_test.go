@@ -80,9 +80,45 @@ func (w *simWorld) checkExclusive() {
 			}
 		}
 		for _, e := range sw.ReuseEnds {
-			w.find("sign-in ended because a replaced refresh token was used again: %s", e)
+			if w.reuseOK[e.ID] {
+				continue
+			}
+			if w.testedRetired(sw, e.ID) {
+				// Only touched here, under the lock of view.
+				if w.reuseOK == nil {
+					w.reuseOK = map[int]bool{}
+				}
+				w.reuseOK[e.ID] = true
+				continue
+			}
+			w.find("sign-in ended because a replaced refresh token was used again: %s (sign-in %d)", e.Key, e.ID)
 		}
 	})
+}
+
+// testedRetired reports whether sign-in id was ended by the test of a
+// retired sign-in (see testRetired), which harms nobody: a pool has it as
+// retired or refused, and no open window holds it.
+func (w *simWorld) testedRetired(sw *sim.World, id int) bool {
+	for _, p := range w.pcs {
+		for _, win := range p.windows() {
+			if c := win.Credential(); c != nil && sw.SignIn(cs(c, "accessToken"), cs(c, "refreshToken")) == id {
+				return false
+			}
+		}
+	}
+	for _, p := range w.pcs {
+		pl := p.pool()
+		if pl == nil {
+			continue
+		}
+		for _, e := range pl.Credentials {
+			if a, r := e.tokens(); sw.SignIn(a, r) == id && (e.retired() || e.InvalidReason == reasonRefused) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // signInKey names the account that sign-in id belongs to.
@@ -273,8 +309,8 @@ func (w *simWorld) settled() (complaint string) {
 				complaint = fmt.Sprintf("account %s is named %q / %q, should be %q / %q", k, se.EmailAddress, se.OrganizationName, a.Email, a.OrgName)
 				return
 			}
-			// A sign-in retired after a long drain may still work; using it
-			// would risk ending it, see reasonStaleDrain.
+			// A sign-in retired after a long drain may still work until it
+			// is tested, see testRetired.
 			if se.Invalid && alive(se) && se.InvalidReason != reasonStaleDrain {
 				complaint = fmt.Sprintf("usable sign-in benched: %s is marked invalid (%s) but its credential works", se.signIn(), se.InvalidReason)
 				return
@@ -300,7 +336,7 @@ func (w *simWorld) settled() (complaint string) {
 		// another /login, which the rotator says.
 		retired := map[string]bool{}
 		for _, e := range sp.Credentials {
-			if e.Invalid && e.InvalidReason == reasonStaleDrain {
+			if e.retired() || e.InvalidReason == reasonRefused {
 				retired[simKey(e)] = true
 			}
 		}

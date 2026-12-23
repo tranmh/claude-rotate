@@ -78,6 +78,12 @@ type Account struct {
 	UsageReads     int     // how often the usage endpoint was really asked
 }
 
+// ReuseEnd is a sign-in that was ended by refresh token reuse.
+type ReuseEnd struct {
+	ID  int    // the sign-in
+	Key string // its account
+}
+
 // World is the whole state of the simulated service.
 type World struct {
 	Config   Config
@@ -85,7 +91,7 @@ type World struct {
 	NextID   int
 	// ReuseEnds lists the sign-ins that were ended because a replaced
 	// refresh token was used again: two parties held one sign-in.
-	ReuseEnds []string
+	ReuseEnds []ReuseEnd
 	Now       func() int64 // ms since epoch, by the test's clock
 }
 
@@ -321,7 +327,7 @@ func (w *World) Refresh(refresh string) (Credential, error) {
 	if a == nil {
 		if a, s := w.bySpent(refresh); a != nil && w.Config.ReuseEndsSignIn && !s.Revoked {
 			s.Revoked = true
-			w.ReuseEnds = append(w.ReuseEnds, fmt.Sprintf("%s (sign-in %d)", Key(a.Account, a.Org), s.ID))
+			w.ReuseEnds = append(w.ReuseEnds, ReuseEnd{s.ID, Key(a.Account, a.Org)})
 		}
 		return nil, Err400
 	}
