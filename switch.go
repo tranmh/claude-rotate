@@ -128,15 +128,19 @@ func viewPool(w io.Writer, r *rotator) (*Pool, error) {
 }
 
 // printAccounts lists the accounts of the pool with the numbers -switch
-// takes: 1 is the account that comes first in the pool file.
+// takes: 1 is the account that comes first in the pool file. For each it
+// shows the last-known usage and when the 5-hour and the weekly window end.
 func printAccounts(w io.Writer, r *rotator, p *Pool) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NO.\tACCOUNT\tUSAGE\tSTATE")
+	fmt.Fprintln(tw, "NO.\tACCOUNT\t5H\t5H ENDS\tWEEK\tWEEK ENDS\tMEASURED\tSTATE")
 	for i, k := range p.accounts() {
 		_, state := p.pick(k, r.pcID, r.now())
-		usage := "not measured yet"
+		usage := "-\t-\t-\t-\tnot yet"
 		if u := p.accountUsage(k); u != nil {
-			usage = fmt.Sprintf("5h %d%% week %d%% (%s)", u.SessionPct, u.WeekPct, ago(r.now().Sub(u.MeasuredAt)))
+			usage = fmt.Sprintf("%d%%\t%s\t%d%%\t%s\t%s",
+				u.SessionPct, windowEnd(u.SessionResets, u.MeasuredAt, r.now()),
+				u.WeekPct, windowEnd(u.WeekResets, u.MeasuredAt, r.now()),
+				ago(r.now().Sub(u.MeasuredAt)))
 		}
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", i+1, p.label(k), usage, state)
 	}

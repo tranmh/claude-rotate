@@ -96,3 +96,30 @@ func TestParseUsageSignedOut(t *testing.T) {
 		t.Fatalf("empty output: err = %v, want an error that is not a verdict", err)
 	}
 }
+
+func TestWindowEnd(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Skip(err)
+	}
+	at := time.Date(2026, 12, 23, 13, 0, 0, 0, berlin)
+	local := func(y int, m time.Month, d, h, min int) string {
+		return time.Date(y, m, d, h, min, 0, 0, berlin).Local().Format("Mon Jan 2 15:04")
+	}
+	for _, c := range []struct {
+		resets string
+		now    time.Time
+		want   string
+	}{
+		{"Dec 23, 4:50pm (Europe/Berlin)", at, local(2026, 12, 23, 16, 50)},
+		{"Dec 27, 4am (Europe/Berlin)", at, local(2026, 12, 27, 4, 0)},
+		{"Jan 2, 4am (Europe/Berlin)", at, local(2027, 1, 2, 4, 0)}, // next year
+		{"Dec 23, 4:50pm (Europe/Berlin)", at.Add(5 * time.Hour), local(2026, 12, 23, 16, 50) + " (over)"},
+		{"", at, "-"},
+		{"in a while", at, "in a while"},
+	} {
+		if got := windowEnd(c.resets, at, c.now); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.resets, got, c.want)
+		}
+	}
+}

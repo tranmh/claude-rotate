@@ -68,6 +68,50 @@ func parseUsage(out string) (Usage, error) {
 	return u, nil
 }
 
+// parseResets turns the end of a window as `/usage` prints it, such as
+// "Dec 23, 4:50pm (Europe/Berlin)", into a time. The text has no year; it
+// is the one that puts the end after measuredAt.
+func parseResets(s string, measuredAt time.Time) (time.Time, bool) {
+	text, zone, ok := strings.Cut(strings.TrimSuffix(s, ")"), " (")
+	if !ok {
+		return time.Time{}, false
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return time.Time{}, false
+	}
+	year := measuredAt.In(loc).Year()
+	for _, layout := range []string{"2006 Jan 2, 3:04pm", "2006 Jan 2, 3pm"} {
+		for _, y := range []int{year, year + 1} {
+			t, err := time.ParseInLocation(layout, fmt.Sprintf("%d %s", y, text), loc)
+			// An hour of slack: the figure can be a little older than
+			// the moment it was recorded.
+			if err == nil && t.After(measuredAt.Add(-time.Hour)) {
+				return t, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// windowEnd describes the end of a usage window in this PC's time zone, or
+// as the CLI printed it when that cannot be read. "-" means that the CLI
+// named no end: no window is running.
+func windowEnd(resets string, measuredAt, now time.Time) string {
+	if resets == "" {
+		return "-"
+	}
+	t, ok := parseResets(resets, measuredAt)
+	if !ok {
+		return resets
+	}
+	s := t.Local().Format("Mon Jan 2 15:04")
+	if !t.After(now) {
+		s += " (over)" // the figure is from before the end
+	}
+	return s
+}
+
 // errSignedOut marks a measurement in which the CLI ran but did not act as a
 // signed-in subscription account: it could not use the credential. Seen with
 // Claude Code 2.1.347 when the server refuses to renew the sign-in.
